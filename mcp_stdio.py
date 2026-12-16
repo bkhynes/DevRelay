@@ -1,6 +1,7 @@
 """Local, mailbox-only MCP compatibility server. No network or execution tools."""
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from bridge import ident
@@ -119,6 +120,25 @@ def serve(session, incoming, outgoing):
             outgoing.flush()
 
 
+def load_token():
+    """Protected operator-supplied token file or inherited environment, never both."""
+    token = os.environ.pop('DEVRELAY_TOKEN', None)
+    token_file = os.environ.pop('DEVRELAY_TOKEN_FILE', None)
+    if (token is None) == (token_file is None):
+        raise ValueError('Exactly one token source required')
+    if token_file is not None:
+        if not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'getuid') or not os.path.isabs(token_file):
+            raise ValueError('Protected token files require an absolute POSIX path')
+        fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError('Unsafe token file')
+            token = stream.read(46).decode('ascii').removesuffix('\n')
+    Service._digest(token)
+    return token
+
+
 def main():
     # Configuration is operator-controlled; no caller-selected DB, project or token.
     try:
@@ -126,8 +146,7 @@ def main():
         if not path.is_file():
             raise ValueError('Database required')
         project = ident(os.environ['DEVRELAY_PROJECT'])
-        token = os.environ.pop('DEVRELAY_TOKEN')
-        Service._digest(token)
+        token = load_token()
         service = Service(path)
     except Exception:
         print('DevRelay configuration unavailable.', file=sys.stderr)

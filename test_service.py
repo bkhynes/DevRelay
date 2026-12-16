@@ -12,16 +12,17 @@ class ServiceTests(unittest.TestCase):
         for owner, actor in [('o1','claude'), ('o1','chatgpt'), ('o1','reader'), ('o2','other')]:
             self.s.provision_actor(owner, actor)
         for owner, project in [('o1','p'), ('o2','q')]:
-            self.s.provision_project(owner, project, {'instructions':'Test', 'workspace':project})
+            self.s.provision_project(owner, project, {'instructions':'Test', 'workspace':'github.com/example/'+project})
         for project, actor, role in [('p','claude','peer'), ('p','chatgpt','peer'), ('p','reader','reader'), ('q','other','peer')]:
             self.s.grant(project, actor, role)
+        self.s.evidence.bind_repository('p','github:123','github.com/example/p')
         self.a, self.b, self.r, self.o = [self.s.issue_token(x) for x in ('claude','chatgpt','reader','other')]
 
     def tearDown(self):
         self.s.close(); self.tmp.cleanup()
 
     def add(self):
-        self.s.call(self.a, 'p', 'add', task='t', objective='Test', files=['x.py'])
+        self.s.call(self.a, 'p', 'add', task='t', objective='Test', files=['x.py'], base_sha='a'*40)
 
     def test_bidirectional(self):
         for token, recipient in [(self.a,'chatgpt'), (self.b,'claude')]:
@@ -49,10 +50,12 @@ class ServiceTests(unittest.TestCase):
 
     def test_stolen_lease_and_self_review(self):
         self.add(); lease=self.s.call(self.a,'p','claim',task='t')['lease']
-        evidence={'summary':'Test'}; tests={'tests':[{'command':'test','exit_code':0}]}
+        evidence={'summary':'Test','final_sha':'b'*40}; tests={'repository_id':'github:123','base_sha':'a'*40,'final_sha':'b'*40,'tests':[{'command':'test','exit_code':0}]}
         with self.assertRaises(PermissionError): self.s.call(self.b,'p','handback',task='t',lease=lease,evidence=evidence)
         self.s.call(self.a,'p','handback',task='t',lease=lease,evidence=evidence)
         with self.assertRaisesRegex(ValueError,'Independent'): self.s.call(self.a,'p','verify',task='t',evidence=tests)
+        with self.assertRaises(PermissionError): self.s.call(self.b,'p','verify',task='t',evidence=tests)
+        self.s.evidence.record_review('p','t','chatgpt',tests,independently_observed=True)
         self.s.call(self.b,'p','verify',task='t',evidence=tests)
         self.assertEqual(self.s.call(self.a,'p','status')[0]['status'],'verified')
 

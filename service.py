@@ -8,6 +8,7 @@ from bridge import Bridge, ident
 from relay_mailbox import Mailbox
 import lease_policy as leases
 from budget import BudgetLedger
+from evidence import EvidenceGate
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -46,6 +47,7 @@ class Service:
         CREATE TABLE IF NOT EXISTS grant_events(project TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, at REAL NOT NULL);
         ''')
         self.budget = BudgetLedger(self.bridge)
+        self.evidence = EvidenceGate(self.bridge)
 
     # Local operator-only methods; never route these through call.
     def provision_actor(self, owner, actor):
@@ -179,7 +181,7 @@ class Service:
             if not self.db.execute('SELECT 1 FROM tasks WHERE project=? AND id=? AND agent=?', (project, args.get('task'), actor)).fetchone():
                 raise PermissionError('Access denied')
             return self.bridge.handback(project, **args)
-        return self.bridge.verify(project, reviewer=actor, **args)
+        return self.evidence.verify(project, reviewer=actor, **args)
 
     def close(self):
         self.bridge.close()
