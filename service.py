@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from bridge import Bridge, ident
 from relay_mailbox import Mailbox
+import lease_policy as leases
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -40,6 +41,7 @@ class Service:
         CREATE TABLE IF NOT EXISTS project_owners(project TEXT PRIMARY KEY REFERENCES projects(id), owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS credentials(digest TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES principals(actor), expires REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS grants(project TEXT REFERENCES project_owners(project), actor TEXT REFERENCES principals(actor), role TEXT NOT NULL, PRIMARY KEY(project,actor));
+        CREATE TABLE IF NOT EXISTS lease_reconciliations(project TEXT NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL, lease_digest TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL, at REAL NOT NULL);
         ''')
 
     # Local operator-only methods; never route these through call.
@@ -50,6 +52,9 @@ class Service:
 
     def provision_project(self, owner, project, context):
         ident(owner); ident(project)
+        if not isinstance(context, dict):
+            raise ValueError('Project context required')
+        context = dict(context, workspace=leases.workspace_key(context.get('workspace')))
         with self.bridge.transaction():
             self.bridge.register(project, context)
             self.db.execute('INSERT INTO project_owners VALUES (?,?)', (project, owner))
@@ -84,6 +89,13 @@ class Service:
             raise PermissionError('Access denied')
         return hashlib.sha256(token.encode('ascii')).hexdigest()
 
+    def reconcile_lease(self, project, task, expected_lease, **attestation):
+        """Operator only: release a stopped worker after inspecting external writes."""
+        with self.bridge.transaction():
+            leases.expire(self.db, time.time())
+        with self.bridge.transaction():
+            leases.reconcile(self.db, project, task, expected_lease, **attestation)
+
     def call(self, token, project, operation, **args):
         """Atomic authorization and operation. Identity is never accepted in args."""
         ident(project)
@@ -100,12 +112,23 @@ class Service:
             if role != 'reader':
                 allowed.add('send')
             if role in ('worker', 'peer'):
-                allowed.update(('add', 'claim', 'handback'))
+                allowed.update(('add', 'claim', 'handback', 'renew', 'check_lease'))
             if role in ('reviewer', 'peer'):
                 allowed.add('verify')
             if operation not in allowed:
                 raise PermissionError('Access denied')
-            return self._execute(project, actor, operation, **args)
+            # Expiry must survive rejected operations. Roll back only the operation savepoint.
+            leases.expire(self.db, time.time())
+            failure = None
+            try:
+                with self.bridge.transaction():
+                    result = self._execute(project, actor, operation, **args)
+            except Exception as exc:
+                failure = exc
+                leases.expire(self.db, time.time())
+        if failure is not None:
+            raise failure
+        return result
 
     def _execute(self, project, actor, operation, /, **args):
         # Whitelist keys to reject identity, clock, permission and arbitrary argument injection.
@@ -113,7 +136,8 @@ class Service:
                   'send': ('recipient', 'message_id', 'kind', 'payload'),
                   'add': ('task', 'objective', 'files', 'depends', 'base_sha'),
                   'claim': ('task', 'ttl'), 'handback': ('task', 'lease', 'evidence'),
-                  'verify': ('task', 'evidence')}
+                  'verify': ('task', 'evidence'), 'renew': ('task', 'lease', 'ttl'),
+                  'check_lease': ('task', 'lease')}
         if set(args) - set(fields[operation]):
             raise ValueError('Unexpected arguments')
         if operation == 'status':
@@ -123,9 +147,18 @@ class Service:
         if operation == 'send':
             return self.mail.send(project, actor, **args)
         if operation == 'add':
+            for path in args.get('files', []):
+                leases.path_key(path)
             return self.bridge.add(project, **args)
         if operation == 'claim':
+            leases.check_conflicts(self.db, project, args.get('task'))
+            if type(args.get('ttl', 900)) is not int:
+                raise ValueError('Invalid TTL')
             return self.bridge.claim(project, agent=actor, **args)
+        if operation == 'renew':
+            return leases.renew(self.db, project, args['task'], actor, args['lease'], args['ttl'])
+        if operation == 'check_lease':
+            return {'expires': leases.active_lease(self.db, project, args['task'], actor, args['lease'], time.time())}
         if operation == 'handback':
             if not self.db.execute('SELECT 1 FROM tasks WHERE project=? AND id=? AND agent=?', (project, args.get('task'), actor)).fetchone():
                 raise PermissionError('Access denied')
