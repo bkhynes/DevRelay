@@ -5,6 +5,7 @@ import re
 import time
 from bridge import ident, SHA
 from lease_policy import workspace_key
+from snapshot_observer import SnapshotObserver
 
 
 def digest(value):
@@ -21,6 +22,8 @@ class EvidenceGate:
         CREATE TABLE IF NOT EXISTS repository_bindings(project TEXT PRIMARY KEY REFERENCES project_owners(project), repository_id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS review_receipts(project TEXT NOT NULL, task TEXT NOT NULL, reviewer TEXT NOT NULL, lease_digest TEXT NOT NULL, report_digest TEXT NOT NULL, review_digest TEXT NOT NULL, grant_event INTEGER NOT NULL, repository_id TEXT NOT NULL, observed_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project,task,reviewer,lease_digest,review_digest,grant_event));
         ''')
+
+        self.snapshots = SnapshotObserver(bridge)
 
     def bind_repository(self, project, repository_id, observed_workspace):
         """Operator-only binding from independently observed provider metadata."""
@@ -83,7 +86,10 @@ class EvidenceGate:
         tests = evidence['tests']
         if not isinstance(tests,list) or not 1 <= len(tests) <= 100 or any(not isinstance(t,dict) or set(t) != {'command','exit_code'} or not isinstance(t['command'],str) or not t['command'].strip() or type(t['exit_code']) is not int or t['exit_code'] != 0 for t in tests):
             raise ValueError('Passing test evidence required')
-        return (project, task, reviewer, hashlib.sha256(lease.encode()).hexdigest(), digest(report), digest(evidence), grant[1], repo)
+        lease_digest = hashlib.sha256(lease.encode()).hexdigest()
+        if repo.startswith('standalone:'):
+            self.snapshots.require_pair(project,task,lease_digest,base,final)
+        return (project, task, reviewer, lease_digest, digest(report), digest(evidence), grant[1], repo)
 
     def record_review(self, project, task, reviewer, evidence, *, independently_observed):
         """Operator attests actual observed revision/test evidence; not a test runner."""

@@ -1,0 +1,104 @@
+import pathlib
+import sqlite3
+import tempfile
+import unittest
+from service import Service
+
+
+class WriteFenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.db=pathlib.Path(self.tmp.name)/'test.db'
+        self.s=Service(self.db)
+        self.s.provision_actor('owner','worker')
+        self.s.provision_actor('owner','other')
+        self.s.provision_project('owner','p',{'workspace':'github.com/example/repo','instructions':'Test'})
+        self.s.grant('p','worker','peer')
+        self.s.grant('p','other','peer')
+        self.s.evidence.bind_github_metadata('p',{'id':123,'full_name':'example/repo'})
+        self.token=self.s.issue_token('worker')
+        self.s.call(self.token,'p','add',task='t',objective='Test',files=['a.py'],base_sha='a'*40)
+        self.lease=self.s.call(self.token,'p','claim',task='t')['lease']
+        self.w=self.s.writes
+        self.args=dict(repository_id='github:123',branch='main',expected_head='a'*40,
+                       proposed_head='b'*40,files=['a.py'])
+
+    def tearDown(self):
+        self.s.close(); self.tmp.cleanup()
+
+    def prepare(self, **changes):
+        self.w.prepare('p','t','worker',self.lease,'r',**dict(self.args,**changes))
+
+    def admit(self, **changes):
+        options=dict(observed_repository_id='github:123',observed_head='a'*40)
+        options.update(changes)
+        return self.w.admit('p','r','worker',self.lease,**options)
+
+    def resolve(self, **changes):
+        options=dict(observed_repository_id='github:123',observed_head='a'*40,
+                     worker_stopped=True,no_pending_write=True)
+        options.update(changes)
+        return self.w.resolve('p','r',**options)
+
+    def test_scope_expected_head_and_identity(self):
+        for changes in (dict(repository_id='github:999'),dict(expected_head='c'*40),
+                        dict(files=['A.py']),dict(files=['outside.py'])):
+            with self.assertRaises(PermissionError): self.prepare(**changes)
+        with self.assertRaises(ValueError): self.prepare(files=['a.py','A.py'])
+        self.prepare()
+        for changes in (dict(observed_repository_id='github:999'),dict(observed_head='c'*40)):
+            with self.assertRaises(PermissionError): self.admit(**changes)
+        result=self.admit()
+        self.assertFalse(result['written'])
+        self.assertEqual(result['expected_head'],'a'*40)
+        with self.assertRaises(PermissionError): self.admit()
+
+    def test_unresolved_blocks_handback_and_reconcile(self):
+        self.prepare(); self.admit()
+        with self.assertRaises(PermissionError):
+            self.s.call(self.token,'p','handback',task='t',lease=self.lease,evidence={'summary':'Done'})
+        self.s.revoke_grant('p','worker')
+        with self.assertRaises(PermissionError):
+            self.s.reconcile_lease('p','t',self.lease,worker_stopped=True,
+                                   no_unresolved_writes=True,evidence='Test')
+        with self.assertRaises(PermissionError): self.resolve(observed_head='c'*40)
+        with self.assertRaises(PermissionError): self.resolve(no_pending_write=False)
+        self.assertEqual(self.resolve(observed_head='b'*40),'observed_proposed')
+        self.s.reconcile_lease('p','t',self.lease,worker_stopped=True,
+                               no_unresolved_writes=True,evidence='Test')
+
+    def test_stale_grant_and_lease(self):
+        self.prepare()
+        with self.assertRaises(PermissionError):
+            self.w.admit('p','r','other',self.lease,observed_repository_id='github:123',observed_head='a'*40)
+        self.s.revoke_grant('p','worker')
+        with self.assertRaises(PermissionError): self.admit()
+        self.assertEqual(self.resolve(),'cancelled')
+        self.s.reconcile_lease('p','t',self.lease,worker_stopped=True,
+                               no_unresolved_writes=True,evidence='Test')
+        other=self.s.issue_token('other')
+        fresh=self.s.call(other,'p','claim',task='t')['lease']
+        self.assertNotEqual(fresh,self.lease)
+        with self.assertRaises(PermissionError): self.admit()
+
+    def test_persistent_single_ref_lock(self):
+        self.prepare()
+        other=self.s.issue_token('other')
+        self.s.call(other,'p','add',task='u',objective='Test',files=['b.py'],base_sha='a'*40)
+        lease=self.s.call(other,'p','claim',task='u')['lease']
+        second=Service(self.db)
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                second.writes.prepare('p','u','other',lease,'r2',**dict(self.args,files=['b.py']))
+            self.assertEqual(second.writes.resolve('p','r',observed_repository_id='github:123',
+                observed_head='a'*40,worker_stopped=True,no_pending_write=True),'cancelled')
+            second.writes.prepare('p','u','other',lease,'r2',**dict(self.args,files=['b.py']))
+        finally:
+            second.close()
+
+    def test_operator_only_and_unadmitted_proposed_head(self):
+        for op in ('prepare','admit','resolve','writes'):
+            with self.assertRaises(PermissionError): self.s.call(self.token,'p',op)
+        self.prepare()
+        with self.assertRaises(PermissionError): self.resolve(observed_head='b'*40)
+        self.assertEqual(self.resolve(),'cancelled')

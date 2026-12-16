@@ -10,6 +10,7 @@ import lease_policy as leases
 from budget import BudgetLedger
 from evidence import EvidenceGate
 from admission import Admission
+from write_fence import WriteFence
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -50,6 +51,7 @@ class Service:
         self.budget = BudgetLedger(self.bridge)
         self.evidence = EvidenceGate(self.bridge)
         self.admission = Admission(self.bridge, self.budget)
+        self.writes = WriteFence(self.bridge)
 
     # Local operator-only methods; never route these through call.
     def provision_actor(self, owner, actor):
@@ -112,6 +114,7 @@ class Service:
         with self.bridge.transaction():
             leases.expire(self.db, time.time())
         with self.bridge.transaction():
+            self.writes.require_clear(project, task)
             leases.reconcile(self.db, project, task, expected_lease, **attestation)
 
     def call(self, token, project, operation, **args):
@@ -180,6 +183,7 @@ class Service:
         if operation == 'check_lease':
             return {'expires': leases.active_lease(self.db, project, args['task'], actor, args['lease'], time.time())}
         if operation == 'handback':
+            self.writes.require_clear(project, args.get('task'))
             if not self.db.execute('SELECT 1 FROM tasks WHERE project=? AND id=? AND agent=?', (project, args.get('task'), actor)).fetchone():
                 raise PermissionError('Access denied')
             return self.bridge.handback(project, **args)

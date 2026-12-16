@@ -12,16 +12,25 @@ class StandaloneTests(unittest.TestCase):
         for actor in ('worker','reviewer'): self.s.grant('p',actor,'peer')
         self.w,self.r=[self.s.issue_token(a) for a in ('worker','reviewer')]
         self.s.evidence.bind_standalone('p','1'*32,'LOCAL-WORK')
-        self.s.call(self.w,'p','add',task='t',objective='Test',files=['a.py'],base_sha='a'*64)
+        self.root=pathlib.Path(self.tmp.name).resolve()/'workspace'; self.root.mkdir()
+        self.file=self.root/'a.py'; self.file.write_text('base')
+        self.s.evidence.snapshots.register_root('p',self.root)
+        base=self.s.evidence.snapshots.capture('p')
+        self.s.call(self.w,'p','add',task='t',objective='Test',files=['a.py'],base_sha=base)
         lease=self.s.call(self.w,'p','claim',task='t')['lease']
-        self.s.call(self.w,'p','handback',task='t',lease=lease,evidence={'summary':'Done','final_sha':'b'*64})
-        self.e=dict(repository_id='standalone:'+'1'*32,base_sha='a'*64,final_sha='b'*64,tests=[{'command':'test','exit_code':0}])
+        self.s.evidence.snapshots.observe('p','t','base')
+        self.file.write_text('final')
+        final=self.s.evidence.snapshots.capture('p')
+        self.s.call(self.w,'p','handback',task='t',lease=lease,evidence={'summary':'Done','final_sha':final})
+        self.e=dict(repository_id='standalone:'+'1'*32,base_sha=base,final_sha=final,tests=[{'command':'test','exit_code':0}])
 
     def tearDown(self): self.s.close(); self.tmp.cleanup()
 
     def test_standalone_requires_exact_independent_receipt(self):
         with self.assertRaises(PermissionError): self.s.call(self.r,'p','verify',task='t',evidence=self.e)
         with self.assertRaises(ValueError): self.s.evidence.record_review('p','t','reviewer',dict(self.e,final_sha='b'*40),independently_observed=True)
+        with self.assertRaises(PermissionError): self.s.evidence.record_review('p','t','reviewer',self.e,independently_observed=True)
+        self.s.evidence.snapshots.observe('p','t','final')
         self.s.evidence.record_review('p','t','reviewer',self.e,independently_observed=True)
         self.s.call(self.r,'p','verify',task='t',evidence=self.e)
         self.assertEqual(self.s.call(self.w,'p','status')[0]['status'],'verified')
