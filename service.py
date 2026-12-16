@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from bridge import Bridge, ident
 from relay_mailbox import Mailbox
 import lease_policy as leases
+from budget import BudgetLedger
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -42,7 +43,9 @@ class Service:
         CREATE TABLE IF NOT EXISTS credentials(digest TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES principals(actor), expires REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS grants(project TEXT REFERENCES project_owners(project), actor TEXT REFERENCES principals(actor), role TEXT NOT NULL, PRIMARY KEY(project,actor));
         CREATE TABLE IF NOT EXISTS lease_reconciliations(project TEXT NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL, lease_digest TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL, at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS grant_events(project TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, at REAL NOT NULL);
         ''')
+        self.budget = BudgetLedger(self.bridge)
 
     # Local operator-only methods; never route these through call.
     def provision_actor(self, owner, actor):
@@ -68,7 +71,18 @@ class Service:
             if not row:
                 raise PermissionError('Access denied')
             self.db.execute('INSERT INTO grants VALUES (?,?,?)', (project, actor, role))
-            self.mail.grant(project, actor)
+            # Retain historical mailbox membership for foreign keys; service checks live grants.
+            self.db.execute('INSERT OR IGNORE INTO participants VALUES (?,?)', (project, actor))
+            self.db.execute('INSERT INTO grant_events VALUES (?,?,?,?)', (project, actor, 'granted', time.time()))
+
+    def revoke_grant(self, project, actor):
+        """Operator only; revoke access without releasing uncertain work."""
+        ident(project); ident(actor)
+        with self.bridge.transaction():
+            if not self.db.execute('DELETE FROM grants WHERE project=? AND actor=?', (project, actor)).rowcount:
+                raise PermissionError('Unknown grant')
+            self.db.execute("UPDATE tasks SET status='reconcile' WHERE project=? AND agent=? AND status='active'", (project, actor))
+            self.db.execute('INSERT INTO grant_events VALUES (?,?,?,?)', (project, actor, 'revoked', time.time()))
 
     def issue_token(self, actor, ttl=3600):
         ident(actor)
@@ -145,6 +159,8 @@ class Service:
         if operation == 'inbox':
             return self.mail.inbox(project, actor, **args)
         if operation == 'send':
+            if not self.db.execute('SELECT 1 FROM grants WHERE project=? AND actor=?', (project, args.get('recipient'))).fetchone():
+                raise PermissionError('Access denied')
             return self.mail.send(project, actor, **args)
         if operation == 'add':
             for path in args.get('files', []):

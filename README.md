@@ -3,7 +3,7 @@ Develop together. Deliver faster.
 
 Project-neutral local coordination prototype. Claude is the first planned live integration, followed by ChatGPT and Grok. The existing Grok mock contract is retained. The common SQLite mailbox allows any registered participant to initiate or receive messages; it is not a network or authentication service. Provider adapters return unverified proposals, not executed code.
 
-Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 43 tests passed in the latest local regression run (including twelve new lease/concurrency tests). No network requests, credentials, or costs were incurred.
+Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 56 tests passed in the latest local regression run (including thirteen new budget/grant tests). No network requests, credentials, or costs were incurred.
 
 ## Resume development (any AI agent or human)
 
