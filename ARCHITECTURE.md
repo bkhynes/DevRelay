@@ -9,6 +9,8 @@
 | service.py | Authenticated local operation boundary; operator-only provisioning, hashed bearer credentials, owner/project grants, role authorization and nested transaction savepoints |
 | lease_policy.py | Canonical workspace aliases, conservative file conflict checks, local expiry, renewal and operator reconciliation |
 | budget.py | Operator-only local spending state machine, cumulative owner ceilings, transactional reservations, lease-bound dispatch and settlement audit; no provider transport |
+| mcp_stdio.py | Local legacy-lifecycle MCP compatibility server, fixed credential/project and mailbox-only tool allowlist; bounded input frames and sanitized tool errors |
+| test_mcp_stdio.py | Seven simulated-client and actual local subprocess regressions |
 | test_budget.py | Thirteen budget, concurrency and grant-revocation regressions |
 | test_leases.py | Twelve lease and concurrency regressions |
 | test_service.py | Ten local security regressions |
@@ -19,6 +21,9 @@ Current tables: projects(id, context), tasks(project, id, spec, status, agent, l
 
 ## Local budget boundary
 spend_caps holds owner-wide cumulative USD micro-unit ceilings (absent means zero). spend_requests uses unique owner/request IDs and stores project, task, provider/model, approved packet and original lease digests, reservation, actual cost and state. spend_events records state and ceiling changes. Reserve and dispatch recheck active task and grant; dispatch also rechecks original lease and cap. Unknown or dispatched requests retain holds until trusted settlement. Cancellation is allowed only before dispatch; no duplicate dispatch or automatic retry. Overage is recorded and blocks further admissions. All methods are trusted operator-only and do not send network requests. No automatic budget reset. Pricing, authenticated provider receipts, packet digest enforcement at the actual transport boundary and external execution fencing are still required. Legacy provider callbacks are not wired to this ledger.
+
+## Local Claude-first stdio interface
+DR-005a adds an independent mailbox-only boundary using Service.call, not a remote server. Supported handshake-family revisions: 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25; only the simulated 2025-11-25 client is tested. The server exposes status, inbox (max 10 messages) and send. Proposed assignments are messages only, not authority to execute. No task claim, verify, budget, provider transport, external writes or operator methods are accessible. Operator configures DB, project and token through protected environment; all tools recheck live grants. Trusted local OS boundary is required. See CLAUDE_SETUP.md. Real Claude client interoperability, cross-client acceptance and broader security gates remain outstanding.
 
 ## Target architecture (not yet implemented)
 Authenticated agent clients (Claude Code / ChatGPT / Grok / future providers) <-> private MCP or equivalent authenticated tool boundary <-> application service <-> durable transactional task, mailbox, policy, budget and audit store. Provider advisory adapters and authorized coding executors are separate capabilities. Repository access is project-scoped and may be read-only, patch-only or write-authorized. A provider response cannot grant privileges, execute a commit or verify its own work.
@@ -34,7 +39,7 @@ All agents use the same conceptual tool surface: list authorized projects/tasks;
 - Independent reviewer checks exact commit/diff and executed tests; recorded claims are not proof. Separate implemented, tested, deployed and live accepted states.
 
 ## Dependency-aware delivery
-DR-004a: local service boundary and policy implemented and tested. DR-004b: local canonical workspaces, expiry, lease renewal/check and operator reconciliation implemented and tested. DR-004c1: local budget state, grant revocation and audit tested. DR-004c2: immutable repository identity, external write fencing, authenticated evidence, trusted pricing and live dispatch boundary. DR-005: Claude MCP/client integration and observed two-way exchange. DR-006/007: ChatGPT and Grok adapters/executors sharing the same policy. DR-008: dashboard, measured scheduling and recovery. DR-009: legacy migration only after accepted replacement. MASTER_TODO.md is authoritative if ordering changes.
+DR-004a: local service boundary and policy implemented and tested. DR-004b: local canonical workspaces, expiry, lease renewal/check and operator reconciliation implemented and tested. DR-004c1: local budget state, grant revocation and audit tested. DR-004c2: immutable repository identity, external write fencing, authenticated evidence, trusted pricing and live dispatch boundary. DR-005a: local restricted mailbox stdio prototype tested. DR-005b: actual Claude client integration and observed two-way exchange; security prerequisites still mandatory. DR-006/007: ChatGPT and Grok adapters/executors sharing the same policy. DR-008: dashboard, measured scheduling and recovery. DR-009: legacy migration only after accepted replacement. MASTER_TODO.md is authoritative if ordering changes.
 
 ## Public onboarding
 Use synthetic example projects and agent IDs in docs and tests. Do not register real projects in source or commit local DB files, environment files, API keys, tokens, actual messages or private repository details. No hosting stack is selected yet; choose one only after evaluating authorization, durable storage, costs and operational constraints.
