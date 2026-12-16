@@ -3,6 +3,9 @@
 - [x] DR-002: Claude-first advisory transport contract and durable bidirectional mailbox, 11 new mocked/local tests. No live connection.
 - [x] DR-003: initial public standalone source import approved; 21/21 local CPU regressions passed. No live provider calls.
 - [ ] DR-004: authenticated service, per-owner project grants, canonical workspace identity, leases/reconciliation, independent evidence verification, transactional spend reservation and unique request handling. Replace trusted caller assumptions with enforced server-side policy.
+  - [x] DR-004a: authenticated local service boundary, hashed expiring and revocable bearer credentials, operator-only provisioning, owner/project grants, role checks and lease-owner checks; 10 new security regressions. Full local suite 31/31 passed, Python 3.13.5, 1.470s, exit 0, no network. Base 498dec8. Not a deployed service.
+  - [ ] DR-004b: canonical workspace identity, lease expiry persistence, reconciliation and fencing; add concurrent-worker tests.
+  - [ ] DR-004c: durable reservation/settlement and unique dispatch, authenticated evidence provenance, grant revocation, audit and network-ready operational safeguards. No paid calls.
 - [ ] DR-005: Claude first: private MCP server and Claude Code/Claude client configuration, secure credential provisioning if API route used, validate both directions with approved permissions and cost limits.
 - [ ] DR-006: ChatGPT private connector; authenticated bidirectional task/message tools and independent regression evidence.
 - [ ] DR-007: Grok adapter and executor integration, same policy and evidence gates.

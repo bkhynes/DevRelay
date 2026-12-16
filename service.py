@@ -1,0 +1,136 @@
+"""Authenticated local service boundary; no HTTP, provider dispatch or repository tools."""
+import hashlib
+import re
+import secrets
+import time
+from contextlib import contextmanager
+from bridge import Bridge, ident
+from relay_mailbox import Mailbox
+
+TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
+ROLES = {'reader', 'worker', 'reviewer', 'peer'}
+
+
+class TransactionalBridge(Bridge):
+    @contextmanager
+    def transaction(self):
+        if not self.db.in_transaction:
+            with super().transaction():
+                yield
+            return
+        name = 'nested_' + secrets.token_hex(8)
+        self.db.execute('SAVEPOINT ' + name)
+        try:
+            yield
+        except BaseException:
+            self.db.execute('ROLLBACK TO ' + name)
+            raise
+        finally:
+            self.db.execute('RELEASE ' + name)
+
+
+class Service:
+    """Trusted operator constructs this object; expose only call to agent clients."""
+    def __init__(self, path):
+        self.bridge = TransactionalBridge(path)
+        self.mail = Mailbox(self.bridge)
+        self.db = self.bridge.db
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS principals(actor TEXT PRIMARY KEY, owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS project_owners(project TEXT PRIMARY KEY REFERENCES projects(id), owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS credentials(digest TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES principals(actor), expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS grants(project TEXT REFERENCES project_owners(project), actor TEXT REFERENCES principals(actor), role TEXT NOT NULL, PRIMARY KEY(project,actor));
+        ''')
+
+    # Local operator-only methods; never route these through call.
+    def provision_actor(self, owner, actor):
+        ident(owner); ident(actor)
+        with self.bridge.transaction():
+            self.db.execute('INSERT INTO principals VALUES (?,?)', (actor, owner))
+
+    def provision_project(self, owner, project, context):
+        ident(owner); ident(project)
+        with self.bridge.transaction():
+            self.bridge.register(project, context)
+            self.db.execute('INSERT INTO project_owners VALUES (?,?)', (project, owner))
+
+    def grant(self, project, actor, role):
+        ident(project); ident(actor)
+        if role not in ROLES:
+            raise ValueError('Unknown role')
+        with self.bridge.transaction():
+            row = self.db.execute('SELECT 1 FROM project_owners p JOIN principals a ON a.owner=p.owner WHERE p.project=? AND a.actor=?', (project, actor)).fetchone()
+            if not row:
+                raise PermissionError('Access denied')
+            self.db.execute('INSERT INTO grants VALUES (?,?,?)', (project, actor, role))
+            self.mail.grant(project, actor)
+
+    def issue_token(self, actor, ttl=3600):
+        ident(actor)
+        if type(ttl) is not int or not 1 <= ttl <= 86400:
+            raise ValueError('Invalid credential TTL')
+        token = secrets.token_urlsafe(32)
+        with self.bridge.transaction():
+            self.db.execute('INSERT INTO credentials VALUES (?,?,?)', (self._digest(token), actor, time.time()+ttl))
+        return token
+
+    def revoke_token(self, token):
+        with self.bridge.transaction():
+            self.db.execute('DELETE FROM credentials WHERE digest=?', (self._digest(token),))
+
+    @staticmethod
+    def _digest(token):
+        if not isinstance(token, str) or not TOKEN.fullmatch(token):
+            raise PermissionError('Access denied')
+        return hashlib.sha256(token.encode('ascii')).hexdigest()
+
+    def call(self, token, project, operation, **args):
+        """Atomic authorization and operation. Identity is never accepted in args."""
+        ident(project)
+        with self.bridge.transaction():
+            row = self.db.execute('''SELECT a.actor,g.role FROM credentials c
+                JOIN principals a ON a.actor=c.actor JOIN grants g ON g.actor=a.actor
+                JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
+                WHERE c.digest=? AND c.expires>? AND g.project=?''',
+                (self._digest(token), time.time(), project)).fetchone()
+            if not row:
+                raise PermissionError('Access denied')
+            actor, role = row
+            allowed = {'status', 'inbox'}
+            if role != 'reader':
+                allowed.add('send')
+            if role in ('worker', 'peer'):
+                allowed.update(('add', 'claim', 'handback'))
+            if role in ('reviewer', 'peer'):
+                allowed.add('verify')
+            if operation not in allowed:
+                raise PermissionError('Access denied')
+            return self._execute(project, actor, operation, **args)
+
+    def _execute(self, project, actor, operation, /, **args):
+        # Whitelist keys to reject identity, clock, permission and arbitrary argument injection.
+        fields = {'status': (), 'inbox': ('after', 'limit'),
+                  'send': ('recipient', 'message_id', 'kind', 'payload'),
+                  'add': ('task', 'objective', 'files', 'depends', 'base_sha'),
+                  'claim': ('task', 'ttl'), 'handback': ('task', 'lease', 'evidence'),
+                  'verify': ('task', 'evidence')}
+        if set(args) - set(fields[operation]):
+            raise ValueError('Unexpected arguments')
+        if operation == 'status':
+            return [dict(task=t, status=s, agent=a) for t,s,a in self.db.execute('SELECT id,status,agent FROM tasks WHERE project=? ORDER BY id', (project,))]
+        if operation == 'inbox':
+            return self.mail.inbox(project, actor, **args)
+        if operation == 'send':
+            return self.mail.send(project, actor, **args)
+        if operation == 'add':
+            return self.bridge.add(project, **args)
+        if operation == 'claim':
+            return self.bridge.claim(project, agent=actor, **args)
+        if operation == 'handback':
+            if not self.db.execute('SELECT 1 FROM tasks WHERE project=? AND id=? AND agent=?', (project, args.get('task'), actor)).fetchone():
+                raise PermissionError('Access denied')
+            return self.bridge.handback(project, **args)
+        return self.bridge.verify(project, reviewer=actor, **args)
+
+    def close(self):
+        self.bridge.close()
