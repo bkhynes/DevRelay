@@ -3,6 +3,7 @@ import hashlib
 import re
 import time
 from bridge import ident
+from attestations import active_authority, current_receipt
 
 MAX = 10**12
 
@@ -87,16 +88,18 @@ class BudgetLedger:
             has_authorities = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_authorities'").fetchone()
             if has_authorities:
                 kinds = {r[0] for r in self.db.execute('SELECT kind FROM evidence_authorities WHERE project=?',(project,))}
-                quote = self.db.execute('SELECT expires FROM authenticated_quotes WHERE owner=? AND request_id=?',
+                quote = self.db.execute('SELECT expires,nonce FROM authenticated_quotes WHERE owner=? AND request_id=?',
                                         (owner,request_id)).fetchone()
                 if action == 'dispatch' and ('price' in kinds or quote):
-                    if not quote or quote[0] <= time.time() or 'usage' not in kinds:
+                    if (not quote or quote[0] <= time.time() or not active_authority(self.db,project,'usage')
+                            or not current_receipt(self.db,project,'price',quote[1],fresh=True)):
                         raise PermissionError('Fresh authenticated price and usage authority required')
                 if action == 'settle' and ('usage' in kinds or quote):
-                    observed = self.db.execute('''SELECT u.actual FROM authenticated_usage a JOIN usage_observations u
+                    observed = self.db.execute('''SELECT u.actual,a.nonce FROM authenticated_usage a JOIN usage_observations u
                          ON u.owner=a.owner AND u.request_id=a.request_id WHERE a.owner=? AND a.request_id=?''',
                          (owner,request_id)).fetchone()
-                    if not observed or observed[0] != actual:
+                    if (not observed or observed[0] != actual or
+                            not current_receipt(self.db,project,'usage',observed[1],fresh=True)):
                         raise PermissionError('Authenticated usage receipt required')
             # Record real cost even if above estimate; the overage blocks further reservations.
             target = {'dispatch':'dispatched', 'unknown':'unknown', 'settle':'settled', 'cancel':'cancelled'}[action]

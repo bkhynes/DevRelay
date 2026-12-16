@@ -8,7 +8,7 @@ from github_observer import GitHubObserver, Observation, MAX_AGE
 from bridge import ident, SHA
 from lease_policy import workspace_key
 from snapshot_observer import SnapshotObserver
-from attestations import Attestations
+from attestations import Attestations, current_receipt
 
 
 def digest(value):
@@ -127,7 +127,10 @@ class EvidenceGate:
                            'base_sha':evidence['base_sha'],'final_sha':evidence['final_sha'],
                            'tests':evidence['tests']}
                 nonce = self.authorities.consume(project,'tests',payload,*attestation)
-                self.db.execute('INSERT INTO authenticated_reviews VALUES (?,?)',(digest(key),nonce))
+                prior=self.db.execute('SELECT nonce FROM authenticated_reviews WHERE receipt_key=?',(digest(key),)).fetchone()
+                if prior and current_receipt(self.db,project,'tests',prior[0],fresh=True):
+                    raise PermissionError('Current authenticated review already recorded')
+                self.db.execute('INSERT INTO authenticated_reviews VALUES (?,?) ON CONFLICT(receipt_key) DO UPDATE SET nonce=excluded.nonce',(digest(key),nonce))
             if observed is not None:
                 if (type(observed) is not Observation or
                         observed[:4] != (key[-1],branch,evidence['base_sha'],evidence['final_sha']) or
@@ -157,9 +160,10 @@ class EvidenceGate:
             if key[-1].startswith('github:') and not self.db.execute(
                     'SELECT 1 FROM github_review_observations WHERE receipt_key=?',(digest(key),)).fetchone():
                 raise PermissionError('Independent GitHub review observation required')
-            if self.authorities.required(project,'tests') and not self.db.execute(
-                    'SELECT 1 FROM authenticated_reviews WHERE receipt_key=?',(digest(key),)).fetchone():
-                raise PermissionError('Authenticated test receipt required')
+            if self.authorities.required(project,'tests'):
+                auth=self.db.execute('SELECT nonce FROM authenticated_reviews WHERE receipt_key=?',(digest(key),)).fetchone()
+                if not auth or not current_receipt(self.db,project,'tests',auth[0],fresh=True):
+                    raise PermissionError('Current authenticated test receipt required')
             n = self.db.execute('UPDATE review_receipts SET consumed=1 WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=? AND consumed=0', key).rowcount
             if n != 1:
                 raise PermissionError('Matching independent receipt required')

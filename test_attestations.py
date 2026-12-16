@@ -182,3 +182,81 @@ class AuthenticatedEvidenceTests(unittest.TestCase):
         self.enroll('price','usage')
         with self.assertRaises(PermissionError): self.s.budget.transition('owner','r','dispatch')
         self.assertEqual(self.s.budget._usage('owner'),60)
+
+    def test_revoked_price_holds_reservation_and_never_downgrades(self):
+        self.enroll('price','usage')
+        self.s.budget.set_cap('owner',100); self.approve()
+        self.auth.revoke('p','price',expected_generation=1)
+        self.assertTrue(self.auth.required('p','price'))
+        with self.assertRaises(PermissionError): self.a.admit_serialized('owner',self.packet,self.wire)
+        with self.assertRaises(PermissionError): self.s.budget.transition('owner','r','dispatch')
+        self.assertEqual(self.s.budget._usage('owner'),60)
+        self.s.budget.transition('owner','r','cancel')
+        self.assertEqual(self.s.budget._usage('owner'),0)
+
+    def test_rotation_preserves_history_and_rejects_old_keys(self):
+        self.enroll('price')
+        old=self.quote()
+        self.assertEqual(self.auth.rotate('p','price','trusted-price',b'z'*32,expected_generation=1),2)
+        with self.assertRaises(PermissionError):
+            self.auth.rotate('p','price','trusted-price',b'y'*32,expected_generation=1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.auth.rotate('p','price','trusted-price',self.keys['price'],expected_generation=2)
+        self.s.budget.set_cap('owner',100)
+        with self.assertRaises(PermissionError): self.approve(old)
+        self.keys['price']=b'z'*32
+        self.approve()
+        self.assertEqual(self.s.db.execute('SELECT generation FROM attestation_generations').fetchone()[0],2)
+        self.s.provision_project('other','q',{'workspace':'other','instructions':'Test'})
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.auth.enroll('q','tests','other',b'p'*32)
+
+    def test_revoked_usage_blocks_dispatch_and_preserves_unknown_hold(self):
+        self.enroll('price','usage')
+        self.s.budget.set_cap('owner',100); self.approve()
+        self.a.admit_serialized('owner',self.packet,self.wire)
+        self.s.budget.transition('owner','r','unknown')
+        old=self.usage()
+        self.auth.revoke('p','usage',expected_generation=1)
+        with self.assertRaises(PermissionError):
+            self.a.settle_authenticated('owner',self.packet,'receipt',10,attestation=old)
+        self.assertEqual(self.s.budget._usage('owner'),60)
+        self.auth.rotate('p','usage','trusted-usage',b'z'*32,expected_generation=1)
+        self.keys['usage']=b'z'*32
+        self.a.settle_authenticated('owner',self.packet,'receipt',10,attestation=self.usage())
+        self.assertEqual(self.s.budget._usage('owner'),10)
+
+    def test_old_review_invalidated_and_fresh_rotation_receipt_accepted(self):
+        self.enroll('tests'); e,o,payload=self.review()
+        opts=dict(independently_observed=True,observer=o,branch='main')
+        self.s.evidence.record_review('p','t','reviewer',e,attestation=self.signed('tests',payload),**opts)
+        self.auth.revoke('p','tests',expected_generation=1)
+        with self.assertRaises(PermissionError): self.s.call(self.r,'p','verify',task='t',evidence=e)
+        self.auth.rotate('p','tests','trusted-tests',b'z'*32,expected_generation=1)
+        self.keys['tests']=b'z'*32
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.s.evidence.record_review('p','t','reviewer',e,attestation=self.signed('tests',payload),**opts)
+        self.s.evidence.record_review('p','t','reviewer',e,attestation=self.signed('tests',payload,nonce='fresh'),**opts)
+        self.s.call(self.r,'p','verify',task='t',evidence=e)
+
+    def test_migration_receipts_without_generation_fail_closed(self):
+        self.enroll('price','usage')
+        self.s.budget.set_cap('owner',100); self.approve()
+        self.s.db.execute('DELETE FROM attestation_generations')
+        with self.assertRaises(PermissionError): self.a.admit_serialized('owner',self.packet,self.wire)
+        second=Service(self.path)
+        try:
+            with self.assertRaises(PermissionError): second.admission.admit_serialized('owner',self.packet,self.wire)
+            self.assertTrue(second.admission.authorities.required('p','price'))
+        finally: second.close()
+
+    def test_revocation_visible_across_connections_and_no_agent_control(self):
+        self.enroll('price','usage')
+        self.s.budget.set_cap('owner',100); self.approve()
+        other=Service(self.path)
+        try:
+            other.admission.authorities.revoke('p','usage',expected_generation=1)
+            with self.assertRaises(PermissionError): self.a.admit_serialized('owner',self.packet,self.wire)
+            for op in ('rotate','revoke','authorities'):
+                with self.assertRaises(PermissionError): self.s.call(self.w,'p',op)
+        finally: other.close()
