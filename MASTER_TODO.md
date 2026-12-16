@@ -32,8 +32,9 @@
     - [x] DR-005b1 (local): optional protected POSIX token file, deny symlink/insecure/ambiguous token sources, bidirectional separate subprocess clients using persistent SQLite; three new tests.
     - [ ] DR-005b2: real Claude Code client installation/access and permitted mailbox-only exchange, interoperability and operator provisioning acceptance.
       - [x] Offline client configuration generator and local subprocess preflight, protected database/token path validation and revocation check; three new regressions. No actual Claude session.
-      - [ ] Real client acceptance blocked: Claude executable and official MCP SDK unavailable in test environment. No installation, host access, real credentials or paid session authorized.
-- Latest CPU batch (DR-008 local dashboard): base 7777d8c391a41cb1bda7b1708597210b042b8b59, Python 3.14.8, baseline 180/180 in 8.105s, focused 51/51 in 2.466s, full `python3 -m unittest discover -v` 192/192 in 9.296s, exit 0, no skips. Twelve new tests. No live provider access, credential provisioning, paid requests or deployment.
+      - [x] Local MCP capability hardening: project-pinned mailbox-only tokens, permanent grant-revocation invalidation, role-aware discovery, ten-item status/inbox pages, protected database/sidecar/token paths and exact sanitized local preflight. Nine new tests; no real Claude session.
+      - [ ] Real client acceptance blocked: Claude executable and official MCP SDK unavailable in test environment. No installation, real credentials or paid session authorized; fresh read-only host probe confirmed missing tools.
+- Latest CPU batch (DR-005b2 scoped MCP hardening): base 8970b1d281ce2387d347b14d6bba843bca875246, Python 3.14.8, baseline 192/192 in 9.423s, focused 44/44 in 3.997s, full python3 -m unittest discover -v 201/201 in 10.407s, exit 0, no skips. Nine new tests. No actual Claude session, provider access, provisioning, installation or deployment.
 - [ ] DR-006: ChatGPT private connector; authenticated bidirectional task/message tools and independent regression evidence.
 - [ ] DR-007: Grok adapter and executor integration, same policy and evidence gates.
   - [x] Concrete operator-only Grok TLS and native pricing/response metadata implementation with mock-backed end-to-end admission and overage/independent settlement tests (see shared DR-004c2b2 slice).

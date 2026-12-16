@@ -8,6 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 from bridge import ident
+from local_client_files import protected_database
+from provider_credentials import _read
+from service import Service
 
 
 def protected_file(value):
@@ -22,9 +25,10 @@ def protected_file(value):
 
 def configuration(db, project, token_file):
     ident(project)
-    db, token_file = protected_file(db), protected_file(token_file)
+    db, token_file = protected_database(db), protected_file(token_file)
     if os.path.samefile(db, token_file):
         raise ValueError('Distinct database and token files required')
+    Service._digest(_read(token_file))
     return {'mcpServers': {'devrelay': {'type': 'stdio', 'command': sys.executable,
         'args': [str(Path(__file__).with_name('mcp_stdio.py').resolve())],
         'env': {'DEVRELAY_DB': db, 'DEVRELAY_PROJECT': project, 'DEVRELAY_TOKEN_FILE': token_file}}}}
@@ -33,7 +37,10 @@ def configuration(db, project, token_file):
 def probe(config):
     """Exercise local MCP initialization/list/status only. Not a real Claude session."""
     server = config['mcpServers']['devrelay']
-    env = {k:v for k,v in os.environ.items() if k not in ('DEVRELAY_TOKEN','DEVRELAY_TOKEN_FILE')}
+    settings=server['env']
+    if config!=configuration(settings['DEVRELAY_DB'],settings['DEVRELAY_PROJECT'],settings['DEVRELAY_TOKEN_FILE']):
+        raise ValueError('Only the generated local configuration may be probed')
+    env = {'PATH':os.defpath,'LC_ALL':'C','PYTHONNOUSERSITE':'1'}
     env.update(server['env'])
     frames = [{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-11-25'}},
               {'jsonrpc':'2.0','method':'notifications/initialized'},
@@ -45,7 +52,7 @@ def probe(config):
     replies = [json.loads(line) for line in run.stdout.splitlines()]
     if [r.get('id') for r in replies] != [1,2,3] or any('error' in r for r in replies) or replies[2]['result'].get('isError'):
         raise RuntimeError('Local MCP probe denied')
-    if {t['name'] for t in replies[1]['result']['tools']} != {'status','inbox','send'}:
+    if {t['name'] for t in replies[1]['result']['tools']} not in ({'status','inbox','send'},{'status','inbox'}):
         raise RuntimeError('Unexpected tool surface')
     return {'local_probe':'passed','claude_executable_present':shutil.which('claude') is not None,'actual_claude_session':False}
 

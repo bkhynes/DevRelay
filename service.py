@@ -45,6 +45,8 @@ class Service:
         CREATE TABLE IF NOT EXISTS principals(actor TEXT PRIMARY KEY, owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS project_owners(project TEXT PRIMARY KEY REFERENCES projects(id), owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS credentials(digest TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES principals(actor), expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS mcp_credential_scopes(digest TEXT PRIMARY KEY REFERENCES credentials(digest) ON DELETE CASCADE,
+          project TEXT NOT NULL REFERENCES project_owners(project));
         CREATE TABLE IF NOT EXISTS grants(project TEXT REFERENCES project_owners(project), actor TEXT REFERENCES principals(actor), role TEXT NOT NULL, PRIMARY KEY(project,actor));
         CREATE TABLE IF NOT EXISTS lease_reconciliations(project TEXT NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL, lease_digest TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL, at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS grant_events(project TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, at REAL NOT NULL);
@@ -89,6 +91,8 @@ class Service:
         with self.bridge.transaction():
             if not self.db.execute('DELETE FROM grants WHERE project=? AND actor=?', (project, actor)).rowcount:
                 raise PermissionError('Unknown grant')
+            self.db.execute('''DELETE FROM credentials WHERE actor=? AND digest IN
+                (SELECT digest FROM mcp_credential_scopes WHERE project=?)''',(actor,project))
             self.db.execute("UPDATE tasks SET status='reconcile' WHERE project=? AND agent=? AND status='active'", (project, actor))
             self.db.execute('INSERT INTO grant_events VALUES (?,?,?,?)', (project, actor, 'revoked', time.time()))
 
@@ -100,6 +104,31 @@ class Service:
         with self.bridge.transaction():
             self.db.execute('INSERT INTO credentials VALUES (?,?,?)', (self._digest(token), actor, time.time()+ttl))
         return token
+
+    def issue_mcp_token(self,actor,project,ttl=3600):
+        """Operator-only project-pinned mailbox capability, not an unrestricted actor token."""
+        ident(actor); ident(project)
+        with self.bridge.transaction():
+            if not self.db.execute("""SELECT 1 FROM grants g JOIN principals a ON a.actor=g.actor
+                JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
+                WHERE g.project=? AND g.actor=?""",(project,actor)).fetchone():
+                raise PermissionError('Current project membership required')
+            token=self.issue_token(actor,ttl)
+            self.db.execute('INSERT INTO mcp_credential_scopes VALUES (?,?)',(self._digest(token),project))
+            return token
+
+    def mcp_access(self,token,project):
+        """Check scoped client capability without reading task contents or expiring leases."""
+        ident(project)
+        with self.bridge.transaction():
+            row=self.db.execute("""SELECT g.role FROM credentials c
+                JOIN mcp_credential_scopes m ON m.digest=c.digest
+                JOIN principals a ON a.actor=c.actor JOIN grants g ON g.actor=a.actor AND g.project=m.project
+                JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
+                WHERE c.digest=? AND c.expires>? AND m.project=?""",
+                (self._digest(token),time.time(),project)).fetchone()
+            if not row: raise PermissionError('Access denied')
+            return row[0]
 
     def revoke_token(self, token):
         with self.bridge.transaction():
@@ -137,7 +166,8 @@ class Service:
         after,limit=page_args(after,limit)
         with self.bridge.transaction():
             principal=self.db.execute("""SELECT a.actor,a.owner FROM credentials c
-                JOIN principals a ON a.actor=c.actor WHERE c.digest=? AND c.expires>?""",
+                JOIN principals a ON a.actor=c.actor WHERE c.digest=? AND c.expires>?
+                AND NOT EXISTS(SELECT 1 FROM mcp_credential_scopes m WHERE m.digest=c.digest)""",
                 (self._digest(token),time.time())).fetchone()
             if not principal:
                 raise PermissionError('Access denied')
@@ -150,14 +180,38 @@ class Service:
         """Atomic authorization and operation. Identity is never accepted in args."""
         ident(project)
         with self.bridge.transaction():
-            row = self.db.execute('''SELECT a.actor,g.role FROM credentials c
+            row = self.db.execute('''SELECT a.actor,g.role,m.project FROM credentials c
                 JOIN principals a ON a.actor=c.actor JOIN grants g ON g.actor=a.actor
                 JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
+                LEFT JOIN mcp_credential_scopes m ON m.digest=c.digest
                 WHERE c.digest=? AND c.expires>? AND g.project=?''',
                 (self._digest(token), time.time(), project)).fetchone()
             if not row:
                 raise PermissionError('Access denied')
-            actor, role = row
+            actor, role, scope = row
+            if scope is not None:
+                if scope!=project or operation not in ('status','inbox','send'):
+                    raise PermissionError('Access denied')
+                # Scoped mailbox status is bounded; no global expiry writes on reads.
+                if operation=='status':
+                    if set(args)-{'after','limit'}: raise ValueError('Unexpected arguments')
+                    after,limit=page_args(args.get('after'),args.get('limit',10))
+                    if limit>10: raise ValueError('Invalid MCP status page size')
+                    now=time.time()
+                    return [dict(task=t,status=s,agent=a) for t,s,a in self.db.execute(
+                        """SELECT id,CASE WHEN status='active' AND expires<=? THEN 'reconcile'
+                        ELSE status END,agent FROM tasks WHERE project=? AND id>? ORDER BY id LIMIT ?""",
+                        (now,project,after,limit))]
+                if operation=='inbox':
+                    if set(args)-{'after','limit'}: raise ValueError('Unexpected arguments')
+                    limit=args.get('limit',10)
+                    if type(limit) is not int or not 1<=limit<=10:
+                        raise ValueError('Invalid MCP inbox page size')
+                    return self.mail.inbox(project,actor,after=args.get('after',0),limit=limit)
+                if role=='reader':
+                    raise PermissionError('Access denied')
+                # Mailbox sends have no task/lease mutation; do not expire unrelated projects.
+                return self._execute(project,actor,'send',**args)
             allowed = {'status', 'inbox','dashboard','dashboard_recovery'}
             if role != 'reader':
                 allowed.add('send')

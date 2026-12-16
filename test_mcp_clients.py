@@ -12,15 +12,15 @@ from service import Service
 class ClientTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self.tmp.name)
+        self.root = pathlib.Path(self.tmp.name).resolve()
         self.db = self.root/'test.db'
-        self.s = Service(self.db)
+        self.s = Service(self.db); self.db.chmod(0o600)
         self.s.provision_project('owner','p',{'workspace':'p','instructions':'Test'})
         for agent in ('claude','peer'):
             self.s.provision_actor('owner',agent)
             self.s.grant('p',agent,'peer')
             path=self.root/agent
-            path.write_text(self.s.issue_token(agent)+'\n'); path.chmod(0o600)
+            path.write_text(self.s.issue_mcp_token(agent,'p')+'\n'); path.chmod(0o600)
 
     def tearDown(self):
         self.s.close(); self.tmp.cleanup()
@@ -61,3 +61,23 @@ class ClientTests(unittest.TestCase):
         path=self.root/'link'; path.symlink_to(self.root/'claude')
         self.assertEqual(self.run_client(path).returncode,1)
         self.assertEqual(self.run_client(self.root/'claude',DEVRELAY_TOKEN='x'*43).returncode,1)
+
+    def test_protected_db_and_hardlinked_token_denied(self):
+        self.db.chmod(0o644)
+        self.assertEqual(self.run_client(self.root/'claude').returncode,1)
+        self.db.chmod(0o600)
+        linked=self.root/'linked'
+        os.link(self.root/'claude',linked)
+        self.assertEqual(self.run_client(self.root/'claude').returncode,1)
+        linked.unlink()
+        side=pathlib.Path(str(self.db)+'-journal')
+        side.symlink_to(self.root/'peer')
+        try: self.assertEqual(self.run_client(self.root/'claude').returncode,1)
+        finally: side.unlink()
+
+    def test_insecure_parent_and_symlinked_database_denied(self):
+        link=self.root/'db-link'; link.symlink_to(self.db)
+        self.assertEqual(self.run_client(self.root/'claude',DEVRELAY_DB=str(link)).returncode,1)
+        self.root.chmod(0o755)
+        try: self.assertEqual(self.run_client(self.root/'claude').returncode,1)
+        finally: self.root.chmod(0o700)
