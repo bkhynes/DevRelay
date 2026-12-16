@@ -3,6 +3,9 @@ import sqlite3
 import tempfile
 import unittest
 from service import Service
+from github_observer import GitHubObserver
+from test_github_observer import Fixture, ROOT, U, Y
+from unittest.mock import patch
 
 
 class WriteFenceTests(unittest.TestCase):
@@ -20,6 +23,8 @@ class WriteFenceTests(unittest.TestCase):
         self.s.call(self.token,'p','add',task='t',objective='Test',files=['a.py'],base_sha='a'*40)
         self.lease=self.s.call(self.token,'p','claim',task='t')['lease']
         self.w=self.s.writes
+        self.fixture=Fixture()
+        self.observer=GitHubObserver(self.fixture)
         self.args=dict(repository_id='github:123',branch='main',expected_head='a'*40,
                        proposed_head='b'*40,files=['a.py'])
 
@@ -29,10 +34,8 @@ class WriteFenceTests(unittest.TestCase):
     def prepare(self, **changes):
         self.w.prepare('p','t','worker',self.lease,'r',**dict(self.args,**changes))
 
-    def admit(self, **changes):
-        options=dict(observed_repository_id='github:123',observed_head='a'*40)
-        options.update(changes)
-        return self.w.admit('p','r','worker',self.lease,**options)
+    def admit(self):
+        return self.w.admit('p','r','worker',self.lease,observer=self.observer)
 
     def resolve(self, **changes):
         options=dict(observed_repository_id='github:123',observed_head='a'*40,
@@ -46,8 +49,12 @@ class WriteFenceTests(unittest.TestCase):
             with self.assertRaises(PermissionError): self.prepare(**changes)
         with self.assertRaises(ValueError): self.prepare(files=['a.py','A.py'])
         self.prepare()
-        for changes in (dict(observed_repository_id='github:999'),dict(observed_head='c'*40)):
-            with self.assertRaises(PermissionError): self.admit(**changes)
+        self.fixture.data['/repositories/123']['id']=999
+        with self.assertRaises(PermissionError): self.admit()
+        self.fixture.data['/repositories/123']['id']=123
+        self.fixture.data[ROOT+'/git/ref/heads/main']['object']['sha']='c'*40
+        with self.assertRaises(PermissionError): self.admit()
+        self.fixture.data[ROOT+'/git/ref/heads/main']['object']['sha']='a'*40
         result=self.admit()
         self.assertFalse(result['written'])
         self.assertEqual(result['expected_head'],'a'*40)
@@ -70,7 +77,7 @@ class WriteFenceTests(unittest.TestCase):
     def test_stale_grant_and_lease(self):
         self.prepare()
         with self.assertRaises(PermissionError):
-            self.w.admit('p','r','other',self.lease,observed_repository_id='github:123',observed_head='a'*40)
+            self.w.admit('p','r','other',self.lease,observer=self.observer)
         self.s.revoke_grant('p','worker')
         with self.assertRaises(PermissionError): self.admit()
         self.assertEqual(self.resolve(),'cancelled')
@@ -102,3 +109,47 @@ class WriteFenceTests(unittest.TestCase):
         self.prepare()
         with self.assertRaises(PermissionError): self.resolve(observed_head='b'*40)
         self.assertEqual(self.resolve(),'cancelled')
+
+    def test_exact_delta_required_and_receipt_persisted(self):
+        self.prepare()
+        tree=self.fixture.data[ROOT+'/git/trees/'+U+'?recursive=1']['tree']
+        tree.append(self.fixture.file('outside.py',Y))
+        with self.assertRaises(PermissionError): self.admit()
+        self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM write_observations').fetchone()[0],0)
+        tree.pop()
+        self.admit()
+        second=Service(self.db)
+        try:
+            row=second.db.execute('SELECT repository_id,expected_head,proposed_head,files FROM write_observations').fetchone()
+            self.assertEqual(row,('github:123','a'*40,'b'*40,'["a.py"]'))
+        finally:
+            second.close()
+
+    def test_legacy_attestation_and_untrusted_observer_denied(self):
+        self.prepare()
+        with self.assertRaises(TypeError):
+            self.w.admit('p','r','worker',self.lease,observed_repository_id='github:123',observed_head='a'*40)
+        with self.assertRaises(PermissionError):
+            self.w.admit('p','r','worker',self.lease,observer=object())
+        self.admit()
+
+    def test_revocation_during_observation(self):
+        self.prepare()
+        original=self.fixture.get
+        def get(path):
+            if path=='/repositories/123':
+                if self.s.db.execute('SELECT 1 FROM grants WHERE project=? AND actor=?',('p','worker')).fetchone():
+                    self.s.revoke_grant('p','worker')
+            return original(path)
+        self.fixture.get=get
+        with self.assertRaises(PermissionError): self.admit()
+        self.assertEqual(self.s.db.execute('SELECT state FROM write_intents').fetchone()[0],'prepared')
+
+    def test_expired_observation_rejected(self):
+        self.prepare()
+        original=self.observer.observe
+        def old(*args):
+            value=original(*args)
+            return value._replace(observed_at=value.observed_at-100)
+        with patch.object(self.observer,'observe',side_effect=old):
+            with self.assertRaises(PermissionError): self.admit()
