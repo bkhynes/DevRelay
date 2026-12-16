@@ -1,0 +1,31 @@
+# DevRelay architecture
+
+## Current code map
+| File | Current responsibility |
+| --- | --- |
+| bridge.py | SQLite project/task registry, two global active/reconcile lanes, advisory file conflict and dependency checks, lease issuance, handback and reviewer evidence; legacy Grok advisory adapter |
+| relay_mailbox.py | Persistent participants, directed messages, idempotent identical replay, conflicting replay rejection and paginated recipient inbox |
+| providers.py | Claude-first and Grok advisory request contracts, fixed endpoints, injected transport and reservation, explicit sharing and positive budget gates, bounded messages and unverified responses |
+| test_bridge.py | Local task coordination and legacy adapter tests |
+| test_claude.py | Claude transport contract and mailbox tests |
+
+Current tables: projects(id, context), tasks(project, id, spec, status, agent, lease, expires, result), participants(project, agent), messages(seq, project, sender, recipient, id, kind, payload). Inspect source for exact schema, defaults and constraints. SQLite uses BEGIN IMMEDIATE for local transactions. Task lifecycle is ready -> active -> reported -> verified, with reconcile intended for expired active leases. Expiration handling currently occurs in claim transactions and can roll back on rejection; do not assume durable expiry processing. Dependencies require verified status. File conflict checks include reported work. Message types: assignment, question, reply, handback, review, blocker. The current implementation is a trusted local prototype only.
+
+## Target architecture (not yet implemented)
+Authenticated agent clients (Claude Code / ChatGPT / Grok / future providers) <-> private MCP or equivalent authenticated tool boundary <-> application service <-> durable transactional task, mailbox, policy, budget and audit store. Provider advisory adapters and authorized coding executors are separate capabilities. Repository access is project-scoped and may be read-only, patch-only or write-authorized. A provider response cannot grant privileges, execute a commit or verify its own work.
+
+All agents use the same conceptual tool surface: list authorized projects/tasks; propose or assign work within permission; claim a ready task; renew or reconcile lease; send/read messages; submit evidence; independently review; release or escalate blockers. Owner/admin provisioning, budget changes, credential management and permission grants are separate privileged operations. Names here are design targets, not available tool endpoints.
+
+## Security and concurrency invariants
+- Derive actor and owner identity from validated credentials, never caller-supplied identity strings. Authorize every operation for the target project and capability; deny cross-owner access and self-review.
+- Canonicalize workspace/repository identities and exact file paths. Enforce dependency readiness, two lanes by default, non-overlapping writes and atomic expected-head commits. Use fencing tokens, lease renewal and explicit reconciliation of expired workers; never automatically restart uncertain paid or writing work.
+- Distinguish assignment from authorization to execute. External messages and provider output are untrusted. Validate schemas, size limits, recipient membership, replay IDs and evidence provenance. No secrets in messages or logs.
+- Keep spending at zero unless explicitly approved. Reserve worst-case request cost atomically against a durable budget, enforce unique request IDs, reconcile actual usage and uncertain failures, and prohibit automatic retry after ambiguous dispatch. Provider adapters cannot trust client-supplied approval flags or callbacks.
+- Keep runtime data and private project registrations outside the public repo. Use secret manager/environment injection only after approved provisioning. Do not expose raw database methods as network tools.
+- Independent reviewer checks exact commit/diff and executed tests; recorded claims are not proof. Separate implemented, tested, deployed and live accepted states.
+
+## Dependency-aware delivery
+DR-004: secure service boundary and policy, then canonical workspaces, lease fencing/reconciliation, idempotent dispatch, spending and audit. DR-005: Claude MCP/client integration and observed two-way exchange. DR-006/007: ChatGPT and Grok adapters/executors sharing the same policy. DR-008: dashboard, measured scheduling and recovery. DR-009: legacy migration only after accepted replacement. MASTER_TODO.md is authoritative if ordering changes.
+
+## Public onboarding
+Use synthetic example projects and agent IDs in docs and tests. Do not register real projects in source or commit local DB files, environment files, API keys, tokens, actual messages or private repository details. No hosting stack is selected yet; choose one only after evaluating authorization, durable storage, costs and operational constraints.
