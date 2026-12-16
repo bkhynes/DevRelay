@@ -11,3 +11,10 @@ The three tools are status, inbox (after cursor, limit 1–10), and send (recipi
 
 ## Acceptance
 Run python -m unittest discover -v. A real Claude Code client connection, protocol interoperability, protected provisioning, and two-way exchange with a second authorized client must still be observed before claiming live integration. Keep external executor, remote transport and paid provider requests disabled until the outstanding DR-004c2 safeguards pass. No client installation or token provisioning was performed during this batch.
+
+## Offline preflight helper (POSIX)
+From a trusted checkout, with an existing operator-provisioned DB and token file in protected directories (both files owner-only), run:
+
+    python claude_preflight.py --db /absolute/private/devrelay.db --project example --token-file /absolute/private/agent.token --probe
+
+The probe starts only the local Python MCP server, exercises initialization, tool listing and status, and prints a sanitized result plus Claude executable presence. It does not launch Claude, install software, initiate model calls or exchange private messages. Omit --probe to print a Claude-compatible mcpServers JSON config with paths only; keep it local and untracked. Do not pipe it into an existing config without reviewing/merging. The files and directories must remain protected; this is not isolation against the same OS user. See https://code.claude.com/docs/en/mcp for the actual client setup. Claude executable/official MCP SDK were not available during the latest test run. Real client acceptance still requires explicit authorized access.

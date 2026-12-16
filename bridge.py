@@ -32,7 +32,7 @@ class Bridge:
     def add(self, project, task, *, objective, files, depends=(), base_sha=None):
         ident(project); ident(task)
         if not isinstance(objective,str) or not objective.strip(): raise ValueError('Objective required')
-        if base_sha is not None and not SHA.fullmatch(base_sha): raise ValueError('Invalid base SHA')
+        if base_sha is not None and (not isinstance(base_sha, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', base_sha)): raise ValueError('Invalid base SHA')
         if not isinstance(files,list) or not files or any(not isinstance(p,str) or not p or p.startswith('/') or '\\' in p or any(x in ('','.','..') for x in p.split('/')) or '*' in p for p in files): raise ValueError('Specify exact relative file paths')
         deps=list(dict.fromkeys(ident(d) for d in depends))
         spec=dict(objective=objective,files=sorted(set(files)),depends=deps,base_sha=base_sha)

@@ -9,6 +9,7 @@ from relay_mailbox import Mailbox
 import lease_policy as leases
 from budget import BudgetLedger
 from evidence import EvidenceGate
+from admission import Admission
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -48,6 +49,7 @@ class Service:
         ''')
         self.budget = BudgetLedger(self.bridge)
         self.evidence = EvidenceGate(self.bridge)
+        self.admission = Admission(self.bridge, self.budget)
 
     # Local operator-only methods; never route these through call.
     def provision_actor(self, owner, actor):

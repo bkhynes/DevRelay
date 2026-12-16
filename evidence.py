@@ -30,6 +30,25 @@ class EvidenceGate:
         workspace = workspace_key(observed_workspace)
         if not workspace.startswith('github.com/'):
             raise ValueError('GitHub workspace required')
+        self._bind(project, repository_id, workspace)
+
+    def bind_github_metadata(self, project, metadata):
+        """Accept independently fetched metadata from a trusted operator, not an agent."""
+        if not isinstance(metadata, dict) or type(metadata.get('id')) is not int or metadata['id'] <= 0 or not isinstance(metadata.get('full_name'), str):
+            raise ValueError('Invalid provider metadata')
+        self.bind_repository(project, 'github:' + str(metadata['id']), 'github.com/' + metadata['full_name'])
+
+    def bind_standalone(self, project, workspace_id, observed_workspace):
+        """Operator-owned stable UUID (32 lowercase hex), SHA-256 snapshot revisions."""
+        ident(project)
+        if not isinstance(workspace_id, str) or not re.fullmatch(r'[0-9a-f]{32}', workspace_id):
+            raise ValueError('Stable standalone UUID required')
+        workspace = workspace_key(observed_workspace)
+        if workspace.startswith('github.com/'):
+            raise ValueError('Standalone workspace required')
+        self._bind(project, 'standalone:' + workspace_id, workspace)
+
+    def _bind(self, project, repository_id, workspace):
         with self.bridge.transaction():
             row = self.db.execute('SELECT p.context FROM projects p JOIN project_owners o ON o.project=p.id WHERE p.id=?', (project,)).fetchone()
             if not row or workspace_key(json.loads(row[0]).get('workspace')) != workspace:
@@ -39,7 +58,7 @@ class EvidenceGate:
                 if existing != (repository_id, workspace):
                     raise PermissionError('Repository binding cannot be replaced')
                 return
-            if self.db.execute('SELECT 1 FROM repository_bindings WHERE repository_id=?', (repository_id,)).fetchone():
+            if self.db.execute('SELECT 1 FROM repository_bindings WHERE repository_id=? OR workspace=?', (repository_id, workspace)).fetchone():
                 raise PermissionError('Repository already bound')
             self.db.execute('INSERT INTO repository_bindings VALUES (?,?,?)', (project, repository_id, workspace))
 
@@ -58,7 +77,8 @@ class EvidenceGate:
         if not isinstance(evidence, dict) or set(evidence) != {'repository_id','base_sha','final_sha','tests'}:
             raise ValueError('Exact review evidence required')
         base, final = evidence['base_sha'], evidence['final_sha']
-        if evidence['repository_id'] != repo or not isinstance(base,str) or not SHA.fullmatch(base) or not isinstance(final,str) or not SHA.fullmatch(final) or base != spec.get('base_sha') or final != report.get('final_sha'):
+        revision = re.compile(r'[0-9a-f]{64}') if repo.startswith('standalone:') else SHA
+        if evidence['repository_id'] != repo or not isinstance(base,str) or not revision.fullmatch(base) or not isinstance(final,str) or not revision.fullmatch(final) or base != spec.get('base_sha') or final != report.get('final_sha'):
             raise ValueError('Repository or revision mismatch')
         tests = evidence['tests']
         if not isinstance(tests,list) or not 1 <= len(tests) <= 100 or any(not isinstance(t,dict) or set(t) != {'command','exit_code'} or not isinstance(t['command'],str) or not t['command'].strip() or type(t['exit_code']) is not int or t['exit_code'] != 0 for t in tests):
