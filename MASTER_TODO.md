@@ -33,11 +33,13 @@
     - [ ] DR-005b2: real Claude Code client installation/access and permitted mailbox-only exchange, interoperability and operator provisioning acceptance.
       - [x] Offline client configuration generator and local subprocess preflight, protected database/token path validation and revocation check; three new regressions. No actual Claude session.
       - [ ] Real client acceptance blocked: Claude executable and official MCP SDK unavailable in test environment. No installation, host access, real credentials or paid session authorized.
-- Latest CPU batch (DR-007 protected credentials and billing): base a2f27a496b5830d35ab6dfda378d383b0743a3c3, Python 3.14.8, baseline 171/171 in 7.560s, focused 56/56 in 2.419s, full `python3 -m unittest discover -v` 180/180 in 8.468s, exit 0, no skips. Nine new tests. No live account access, credential provisioning, paid requests or deployment.
+- Latest CPU batch (DR-008 local dashboard): base 7777d8c391a41cb1bda7b1708597210b042b8b59, Python 3.14.8, baseline 180/180 in 8.105s, focused 51/51 in 2.466s, full `python3 -m unittest discover -v` 192/192 in 9.296s, exit 0, no skips. Twelve new tests. No live provider access, credential provisioning, paid requests or deployment.
 - [ ] DR-006: ChatGPT private connector; authenticated bidirectional task/message tools and independent regression evidence.
 - [ ] DR-007: Grok adapter and executor integration, same policy and evidence gates.
   - [x] Concrete operator-only Grok TLS and native pricing/response metadata implementation with mock-backed end-to-end admission and overage/independent settlement tests (see shared DR-004c2b2 slice).
   - [x] Protected project/account-scoped credential source with generation lifecycle and request-level independent billing reconciliation contract; tested with synthetic files/receipts.
   - [ ] Live scoped Grok credentials, exact model pricing and actual authorized advisory exchange, independent provider billing evidence and shared operational/executor security acceptance. No activation until prerequisites are accepted.
 - [ ] DR-008: unified dashboard, safe scheduling, performance measurements and recovery; no automatic deployment, spend or repository writes outside approved policies.
+  - [x] DR-008a: local authenticated project selector, bounded task/recovery pages, effective expiry projection, separate finance permission and project-only held/settled totals, static responsive HTML report CLI. Twelve CPU regressions including actual local subprocess and state preservation. No hosted application or recovery mutations.
+  - [ ] DR-008b: interactive authenticated dashboard, read-only refresh and measured scheduling foundations; operator-approved recovery workflows only after shared execution gates.
 - [ ] DR-009: migrate any project-specific experimental bridge only after shared replacement accepted; preserve other projects and history.

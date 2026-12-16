@@ -11,6 +11,7 @@ from budget import BudgetLedger
 from evidence import EvidenceGate
 from admission import Admission
 from write_fence import WriteFence
+from dashboard import Dashboard, page_args, page
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
@@ -52,6 +53,7 @@ class Service:
         self.evidence = EvidenceGate(self.bridge)
         self.admission = Admission(self.bridge, self.budget)
         self.writes = WriteFence(self.bridge)
+        self.dashboard = Dashboard(self.bridge)
 
     # Local operator-only methods; never route these through call.
     def provision_actor(self, owner, actor):
@@ -117,6 +119,33 @@ class Service:
             self.writes.require_clear(project, task)
             leases.reconcile(self.db, project, task, expected_lease, **attestation)
 
+    def set_dashboard_finance(self,project,actor,enabled):
+        """Trusted operator only; existing project membership is not finance consent."""
+        ident(project); ident(actor)
+        if type(enabled) is not bool:
+            raise ValueError('Explicit finance permission required')
+        with self.bridge.transaction():
+            if not self.db.execute('SELECT 1 FROM grants WHERE project=? AND actor=?',(project,actor)).fetchone():
+                raise PermissionError('Current project grant required')
+            if enabled:
+                self.db.execute('INSERT OR IGNORE INTO dashboard_finance_grants VALUES (?,?)',(project,actor))
+            else:
+                self.db.execute('DELETE FROM dashboard_finance_grants WHERE project=? AND actor=?',(project,actor))
+
+    def dashboard_projects(self,token,*,after=None,limit=10):
+        """Read-only paginated project selector; derive actor and owner from credential."""
+        after,limit=page_args(after,limit)
+        with self.bridge.transaction():
+            principal=self.db.execute("""SELECT a.actor,a.owner FROM credentials c
+                JOIN principals a ON a.actor=c.actor WHERE c.digest=? AND c.expires>?""",
+                (self._digest(token),time.time())).fetchone()
+            if not principal:
+                raise PermissionError('Access denied')
+            rows=self.db.execute("""SELECT p.project,g.role FROM project_owners p JOIN grants g ON g.project=p.project
+                WHERE g.actor=? AND p.owner=? AND p.project>? ORDER BY p.project LIMIT ?""",
+                (*principal,after,limit+1)).fetchall()
+            return page(rows,limit,lambda r:dict(project=r[0],role=r[1]))
+
     def call(self, token, project, operation, **args):
         """Atomic authorization and operation. Identity is never accepted in args."""
         ident(project)
@@ -129,7 +158,7 @@ class Service:
             if not row:
                 raise PermissionError('Access denied')
             actor, role = row
-            allowed = {'status', 'inbox'}
+            allowed = {'status', 'inbox','dashboard','dashboard_recovery'}
             if role != 'reader':
                 allowed.add('send')
             if role in ('worker', 'peer'):
@@ -138,6 +167,13 @@ class Service:
                 allowed.add('verify')
             if operation not in allowed:
                 raise PermissionError('Access denied')
+            # Dashboard reads derive effective expiry without mutating any project.
+            if operation=='dashboard':
+                if set(args)-{'after','limit'}: raise ValueError('Unexpected arguments')
+                return self.dashboard.snapshot(project,actor,**args)
+            if operation=='dashboard_recovery':
+                if set(args)-{'kind','after','limit'}: raise ValueError('Unexpected arguments')
+                return self.dashboard.recovery(project,actor,**args)
             # Expiry must survive rejected operations. Roll back only the operation savepoint.
             leases.expire(self.db, time.time())
             failure = None
