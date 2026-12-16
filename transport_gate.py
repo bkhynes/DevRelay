@@ -7,6 +7,7 @@ from admission import packet_key
 from attestations import active_authority,current_receipt
 from wire_request import serialize,wire_digest
 from grok_tls import GrokTLS, Usage, observe_price
+from provider_credentials import ProviderCredentials
 
 
 class TransportGate:
@@ -18,6 +19,7 @@ class TransportGate:
     def __init__(self,admission):
         self.admission=admission
         self.bridge,self.db=admission.bridge,admission.db
+        self.credentials=ProviderCredentials(self.bridge)
         self.db.execute('''CREATE TABLE IF NOT EXISTS transport_attempts(
             owner TEXT NOT NULL, request_id TEXT NOT NULL, wire_digest TEXT NOT NULL,
             state TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(owner,request_id))''')
@@ -63,12 +65,15 @@ class TransportGate:
         if packet['provider']!='grok':
             raise ValueError('Grok packet required')
         packet=dict(packet)
+        if credential is not None:
+            raise PermissionError('Use configured protected Grok credential')
         with self.bridge.transaction():
             self._check(owner,packet,wire,'reserved')
-        pricing=observe_price(packet['model'],credential,authorized=True)
+            binding=self.credentials.resolve(packet['project'],owner)
+        pricing=observe_price(packet['model'],binding[2],authorized=True)
         adapter=GrokTLS(packet,live_authorized=True,price=pricing,
                        input_upper=input_upper,output_upper=output_upper)
-        result=self.execute(owner,packet,wire,credential=credential,adapter=adapter,authorized=True)
+        result=self.execute(owner,packet,wire,adapter=adapter,authorized=True,_expected_binding=binding[:2])
         if result['outcome']=='returned' and adapter.observation is not None:
             result=dict(result,advisory=adapter.observation.text,verified=False,
                         native_response_id=adapter.observation.response_id)
@@ -82,25 +87,45 @@ class TransportGate:
                 raise PermissionError('Reserved request required')
             adapter.validate_reservation(packet,row[0])
 
-    def execute(self,owner,packet,wire,*,credential=None,adapter=None,authorized=False):
+    def execute(self,owner,packet,wire,*,credential=None,adapter=None,authorized=False,_expected_binding=None):
         ident(owner)
         if self.db.in_transaction or authorized is not True or not callable(adapter):
             raise PermissionError('Explicit private transport authorization required')
-        if not isinstance(credential,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{16,512}',credential):
-            raise ValueError('Protected provider credential required')
         packet_key(packet)
+        concrete=type(adapter) is GrokTLS
+        if concrete or packet['provider']=='grok':
+            if not concrete or packet['provider']!='grok' or credential is not None:
+                raise PermissionError('Grok requires the concrete protected adapter')
+        elif not isinstance(credential,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{16,512}',credential):
+            raise ValueError('Protected provider credential required')
         # No mutable caller packet can change the admitted request.
         packet=dict(packet)
         with self.bridge.transaction():
             wd,_=self._check(owner,packet,wire,'reserved')
             self._grok_quote(owner,packet,adapter)
+            binding=None
+            if concrete:
+                binding=self.credentials.resolve(packet['project'],owner)
+                if _expected_binding is not None and binding[:2]!=_expected_binding:
+                    raise PermissionError('Credential changed during price observation')
+            elif packet['provider']=='grok' and self.credentials.current(packet['project']):
+                raise PermissionError('Configured Grok projects require protected adapter')
             self.admission.admit_serialized(owner,packet,wire)
             self.db.execute('INSERT INTO transport_attempts VALUES (?,?,?,?,?)',
                             (owner,packet['request_id'],wd,'pending',time.time()))
+            if binding:
+                self.db.execute('INSERT INTO grok_dispatch_credentials VALUES (?,?,?,?)',
+                                (owner,packet['request_id'],binding[0],binding[1]))
         # The marker is durable before any callback. A crash leaves the hold.
         with self.bridge.transaction():
             _,deadline=self._check(owner,packet,wire,'dispatched')
             self._grok_quote(owner,packet,adapter)
+            if binding:
+                if binding!=self.credentials.resolve(packet['project'],owner):
+                    raise PermissionError('Credential changed before dispatch')
+                credential=binding[2]
+            elif packet['provider']=='grok' and self.credentials.current(packet['project']):
+                raise PermissionError('Credential configuration changed before dispatch')
             headers=dict(wire.headers)
             if packet['provider']=='claude':
                 headers['x-api-key']=credential

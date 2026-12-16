@@ -24,6 +24,12 @@ class BudgetLedger:
           project TEXT NOT NULL, task TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
           packet_digest TEXT NOT NULL, lease_digest TEXT NOT NULL, reserved INTEGER NOT NULL, actual INTEGER,
           state TEXT NOT NULL, PRIMARY KEY(owner,request_id));
+        CREATE TABLE IF NOT EXISTS grok_dispatch_credentials(owner TEXT NOT NULL, request_id TEXT NOT NULL,
+          generation INTEGER NOT NULL, account TEXT NOT NULL, PRIMARY KEY(owner,request_id));
+        CREATE TABLE IF NOT EXISTS grok_billing_observations(owner TEXT NOT NULL, request_id TEXT NOT NULL,
+          account TEXT NOT NULL, billing_id TEXT NOT NULL, evidence_digest TEXT NOT NULL,
+          response_id TEXT NOT NULL, cost_micro INTEGER NOT NULL, nonce TEXT NOT NULL,
+          PRIMARY KEY(owner,request_id), UNIQUE(account,billing_id));
         CREATE TABLE IF NOT EXISTS grok_native_usage(owner TEXT NOT NULL, request_id TEXT NOT NULL,
           response_id TEXT NOT NULL UNIQUE, packet_digest TEXT NOT NULL, wire_digest TEXT NOT NULL,
           model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
@@ -110,6 +116,14 @@ class BudgetLedger:
                             not current_receipt(self.db,project,'usage',observed[1],fresh=True)):
                         raise PermissionError('Authenticated usage receipt required')
             if action == 'settle':
+                protected=self.db.execute('SELECT account FROM grok_dispatch_credentials WHERE owner=? AND request_id=?',
+                                          (owner,request_id)).fetchone()
+                if protected:
+                    billing=self.db.execute('SELECT account,cost_micro,nonce FROM grok_billing_observations WHERE owner=? AND request_id=?',
+                                            (owner,request_id)).fetchone()
+                    if (not billing or billing[:2]!=(protected[0],actual) or
+                            not current_receipt(self.db,project,'usage',billing[2],fresh=True)):
+                        raise PermissionError('Independent account billing evidence required')
                 native=self.db.execute('SELECT response_id,cost_micro FROM grok_native_usage WHERE owner=? AND request_id=?',
                                        (owner,request_id)).fetchone()
                 if native:

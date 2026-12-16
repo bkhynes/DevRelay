@@ -180,6 +180,42 @@ class Admission:
                             (owner,packet['request_id'],nonce))
             self._settle(owner,packet,receipt_id,actual,independently_observed=True)
 
+    def settle_grok_billing(self,owner,packet,billing,*,attestation):
+        """Reconcile request-level evidence from a separate trusted billing observer.
+
+        No provider export retrieval is implemented; aggregate totals cannot settle
+        individual requests. The signed digest identifies the observer's source
+        artifact, not a provider-native signature.
+        """
+        key=packet_key(packet)
+        ident(owner)
+        if packet['provider']!='grok' or not isinstance(billing,dict) or set(billing)!={
+                'account','billing_id','response_id','cost_ticks','evidence_digest'}:
+            raise ValueError('Exact request-level Grok billing evidence required')
+        for name in ('account','billing_id','response_id'): ident(billing[name])
+        ticks=billing['cost_ticks']
+        if type(ticks) is not int or not 0<=ticks<=10**16 or not isinstance(billing['evidence_digest'],str) or not re.fullmatch(r'[a-f0-9]{64}',billing['evidence_digest']):
+            raise ValueError('Invalid billing cost or evidence digest')
+        actual=amount((ticks+9999)//10000)
+        if not isinstance(attestation,tuple) or len(attestation)!=3:
+            raise PermissionError('Authenticated independent billing required')
+        with self.bridge.transaction():
+            row=self.db.execute("""SELECT d.account,d.generation,n.response_id,n.cost_ticks,n.packet_digest,n.wire_digest
+                FROM grok_dispatch_credentials d JOIN grok_native_usage n ON n.owner=d.owner AND n.request_id=d.request_id
+                WHERE d.owner=? AND d.request_id=?""",(owner,packet['request_id'])).fetchone()
+            if (not row or row[0]!=billing['account'] or row[2]!=billing['response_id']
+                    or ticks<row[3] or key!=row[4]):
+                raise PermissionError('Exact native request and account billing required')
+            payload={'owner':owner,'packet_digest':key,'wire_digest':row[5],
+                     'credential_generation':row[1],'billing':dict(billing),'actual':actual}
+            nonce=self.authorities.consume(packet['project'],'usage',payload,*attestation)
+            self.db.execute('INSERT INTO grok_billing_observations VALUES (?,?,?,?,?,?,?,?)',
+                            (owner,packet['request_id'],row[0],billing['billing_id'],
+                             billing['evidence_digest'],row[2],actual,nonce))
+            self.db.execute('INSERT INTO authenticated_usage VALUES (?,?,?)',
+                            (owner,packet['request_id'],nonce))
+            self._settle(owner,packet,row[2],actual,independently_observed=True)
+
     def _settle(self,owner,packet,receipt_id,actual,*,independently_observed):
         ident(owner); ident(receipt_id); amount(actual)
         key = packet_key(packet)
