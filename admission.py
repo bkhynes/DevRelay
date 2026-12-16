@@ -5,6 +5,7 @@ from bridge import ident
 from budget import amount
 from evidence import digest
 from wire_request import serialize, wire_digest
+from attestations import Attestations
 
 
 def packet_key(packet):
@@ -21,10 +22,20 @@ def packet_key(packet):
     return digest(packet)
 
 
+def packet_key_project(packet):
+    packet_key(packet)
+    return packet['project']
+
+
 class Admission:
     def __init__(self, bridge, budget):
         self.bridge, self.db, self.budget = bridge, bridge.db, budget
+        self.authorities = Attestations(bridge)
         self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS authenticated_quotes(owner TEXT NOT NULL, request_id TEXT NOT NULL,
+          nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(owner,request_id));
+        CREATE TABLE IF NOT EXISTS authenticated_usage(owner TEXT NOT NULL, request_id TEXT NOT NULL,
+          nonce TEXT NOT NULL, PRIMARY KEY(owner,request_id));
         CREATE TABLE IF NOT EXISTS packet_quotes(owner TEXT NOT NULL, request_id TEXT NOT NULL,
           packet_digest TEXT NOT NULL, quote_reference TEXT NOT NULL, expires REAL NOT NULL,
           PRIMARY KEY(owner,request_id));
@@ -38,6 +49,13 @@ class Admission:
 
     def approve(self, packet, worst_case, quote_reference, ttl, *, sharing_approved, price_observed):
         """Trusted operator supplies an independently observed quote; never accepts agent approval."""
+        with self.bridge.transaction():
+            if self.authorities.required(packet_key_project(packet),'price'):
+                raise PermissionError('Authenticated price quote required')
+            self._approve(packet,worst_case,quote_reference,ttl,
+                          sharing_approved=sharing_approved,price_observed=price_observed)
+
+    def _approve(self,packet,worst_case,quote_reference,ttl,*,sharing_approved,price_observed):
         key = packet_key(packet)
         amount(worst_case, True)
         ident(quote_reference)
@@ -66,6 +84,35 @@ class Admission:
                                     (packet['project'],)).fetchone()[0]
             self.db.execute('INSERT INTO wire_quotes VALUES (?,?,?)',
                             (owner,packet['request_id'],wire_digest(expected)))
+
+    def approve_authenticated(self,packet,wire,worst_case,quote_reference,ttl,*,
+                              sharing_approved,attestation):
+        """Authenticate a scoped pricing authority quote, not provider-native billing."""
+        key=packet_key(packet)
+        amount(worst_case,True); ident(quote_reference)
+        if type(ttl) is not int or not 1 <= ttl <= 3600:
+            raise ValueError('Invalid quote TTL')
+        actual=wire_digest(wire)
+        if actual != wire_digest(serialize(packet)):
+            raise PermissionError('Wire request does not match approved packet')
+        if not isinstance(attestation,tuple) or len(attestation)!=3:
+            raise PermissionError('Authenticated price quote required')
+        with self.bridge.transaction():
+            row=self.db.execute('SELECT owner FROM project_owners WHERE project=?',(packet['project'],)).fetchone()
+            if not row:
+                raise PermissionError('Unknown project')
+            owner=row[0]
+            payload={'owner':owner,'packet_digest':key,'wire_digest':actual,
+                     'worst_case':worst_case,'quote_reference':quote_reference,'ttl':ttl}
+            nonce=self.authorities.consume(packet['project'],'price',payload,*attestation)
+            self._approve(packet,worst_case,quote_reference,ttl,
+                          sharing_approved=sharing_approved,price_observed=True)
+            expiry=attestation[0]['expires']
+            self.db.execute('UPDATE packet_quotes SET expires=MIN(expires,?) WHERE owner=? AND request_id=?',
+                            (expiry,owner,packet['request_id']))
+            self.db.execute('INSERT INTO wire_quotes VALUES (?,?,?)',(owner,packet['request_id'],actual))
+            self.db.execute('INSERT INTO authenticated_quotes VALUES (?,?,?,?)',
+                            (owner,packet['request_id'],nonce,expiry))
 
     def admit_serialized(self, owner, packet, wire):
         """Exact local wire admission only; no credentials, HTTP or transmission."""
@@ -99,11 +146,41 @@ class Admission:
                 (owner,packet['request_id'],key,key,packet['project'],packet['task'],packet['provider'],packet['model'])).fetchone()
             if not row or row[0] <= time.time():
                 raise PermissionError('Matching unexpired quote required')
+            if self.authorities.required(packet['project'],'price') and not self.db.execute(
+                    'SELECT 1 FROM authenticated_quotes WHERE owner=? AND request_id=? AND expires>?',
+                    (owner,packet['request_id'],time.time())).fetchone():
+                raise PermissionError('Authenticated price quote required')
             self.budget.transition(owner,packet['request_id'],'dispatch')
             return {'request_id':packet['request_id'],'packet_digest':key,'admitted':True,'sent':False}
 
     def settle_observed(self, owner, packet, receipt_id, actual, *, independently_observed):
         """Record trusted observed cost once; not a provider receipt signature verifier."""
+        with self.bridge.transaction():
+            project=packet_key_project(packet)
+            if self.authorities.required(project,'usage') or self.db.execute(
+                    'SELECT 1 FROM authenticated_quotes WHERE owner=? AND request_id=?',
+                    (owner,packet['request_id'])).fetchone():
+                raise PermissionError('Authenticated usage receipt required')
+            self._settle(owner,packet,receipt_id,actual,independently_observed=independently_observed)
+
+    def settle_authenticated(self,owner,packet,receipt_id,actual,*,attestation):
+        key=packet_key(packet)
+        ident(owner); ident(receipt_id); amount(actual)
+        if not isinstance(attestation,tuple) or len(attestation)!=3:
+            raise PermissionError('Authenticated usage receipt required')
+        with self.bridge.transaction():
+            row=self.db.execute('SELECT wire_digest FROM wire_quotes WHERE owner=? AND request_id=?',
+                                (owner,packet['request_id'])).fetchone()
+            if not row:
+                raise PermissionError('Exact wire approval required')
+            payload={'owner':owner,'packet_digest':key,'wire_digest':row[0],
+                     'receipt_id':receipt_id,'actual':actual}
+            nonce=self.authorities.consume(packet['project'],'usage',payload,*attestation)
+            self.db.execute('INSERT INTO authenticated_usage VALUES (?,?,?)',
+                            (owner,packet['request_id'],nonce))
+            self._settle(owner,packet,receipt_id,actual,independently_observed=True)
+
+    def _settle(self,owner,packet,receipt_id,actual,*,independently_observed):
         ident(owner); ident(receipt_id); amount(actual)
         key = packet_key(packet)
         if independently_observed is not True:

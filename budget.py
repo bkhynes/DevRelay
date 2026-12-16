@@ -82,6 +82,22 @@ class BudgetLedger:
                 current = self.db.execute("SELECT t.lease FROM tasks t JOIN grants g ON g.project=t.project AND g.actor=t.agent WHERE t.project=? AND t.id=? AND t.status='active' AND t.expires>? AND g.role IN ('worker','peer')", (project, task, time.time())).fetchone()
                 if not current or hashlib.sha256(current[0].encode()).hexdigest() != lease_digest:
                     raise PermissionError('Original active lease required')
+            # Enrolled projects cannot bypass authenticated admission via trusted legacy
+            # ledger methods. Standalone legacy ledger users have no authority tables.
+            has_authorities = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_authorities'").fetchone()
+            if has_authorities:
+                kinds = {r[0] for r in self.db.execute('SELECT kind FROM evidence_authorities WHERE project=?',(project,))}
+                quote = self.db.execute('SELECT expires FROM authenticated_quotes WHERE owner=? AND request_id=?',
+                                        (owner,request_id)).fetchone()
+                if action == 'dispatch' and ('price' in kinds or quote):
+                    if not quote or quote[0] <= time.time() or 'usage' not in kinds:
+                        raise PermissionError('Fresh authenticated price and usage authority required')
+                if action == 'settle' and ('usage' in kinds or quote):
+                    observed = self.db.execute('''SELECT u.actual FROM authenticated_usage a JOIN usage_observations u
+                         ON u.owner=a.owner AND u.request_id=a.request_id WHERE a.owner=? AND a.request_id=?''',
+                         (owner,request_id)).fetchone()
+                    if not observed or observed[0] != actual:
+                        raise PermissionError('Authenticated usage receipt required')
             # Record real cost even if above estimate; the overage blocks further reservations.
             target = {'dispatch':'dispatched', 'unknown':'unknown', 'settle':'settled', 'cancel':'cancelled'}[action]
             self.db.execute('UPDATE spend_requests SET state=?,actual=? WHERE owner=? AND request_id=?', (target, actual, owner, request_id))

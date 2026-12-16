@@ -8,6 +8,7 @@ from github_observer import GitHubObserver, Observation, MAX_AGE
 from bridge import ident, SHA
 from lease_policy import workspace_key
 from snapshot_observer import SnapshotObserver
+from attestations import Attestations
 
 
 def digest(value):
@@ -28,6 +29,8 @@ class EvidenceGate:
         ''')
 
         self.snapshots = SnapshotObserver(bridge)
+        self.authorities = Attestations(bridge)
+        self.db.execute('CREATE TABLE IF NOT EXISTS authenticated_reviews(receipt_key TEXT PRIMARY KEY, nonce TEXT NOT NULL)')
 
     def bind_repository(self, project, repository_id, observed_workspace):
         """Operator-only binding from independently observed provider metadata."""
@@ -96,7 +99,7 @@ class EvidenceGate:
         return (project, task, reviewer, lease_digest, digest(report), digest(evidence), grant[1], repo)
 
     def record_review(self, project, task, reviewer, evidence, *, independently_observed,
-                      observer=None, branch=None):
+                      observer=None, branch=None, attestation=None):
         """Operator attests executed tests; GitHub revisions require independent read evidence."""
         if independently_observed is not True:
             raise PermissionError('Independent observation required')
@@ -116,6 +119,15 @@ class EvidenceGate:
         with self.bridge.transaction():
             if key != self._identity(project,task,reviewer,evidence):
                 raise PermissionError('Review identity changed during observation')
+            required = self.authorities.required(project,'tests')
+            if required or attestation is not None:
+                if not isinstance(attestation,tuple) or len(attestation)!=3:
+                    raise PermissionError('Authenticated test receipt required')
+                payload = {'receipt_key':digest(key),'repository_id':key[-1],
+                           'base_sha':evidence['base_sha'],'final_sha':evidence['final_sha'],
+                           'tests':evidence['tests']}
+                nonce = self.authorities.consume(project,'tests',payload,*attestation)
+                self.db.execute('INSERT INTO authenticated_reviews VALUES (?,?)',(digest(key),nonce))
             if observed is not None:
                 if (type(observed) is not Observation or
                         observed[:4] != (key[-1],branch,evidence['base_sha'],evidence['final_sha']) or
@@ -127,10 +139,10 @@ class EvidenceGate:
                                          (project,task,key[3])).fetchall()
                 if writes and writes != [(branch,evidence['final_sha'])]:
                     raise PermissionError('Review does not match resolved write')
-                self.db.execute('INSERT INTO github_review_observations VALUES (?,?,?,?)',
+                self.db.execute('INSERT INTO github_review_observations VALUES (?,?,?,?) ON CONFLICT(receipt_key) DO UPDATE SET branch=excluded.branch,files=excluded.files,observed_at=excluded.observed_at',
                                 (digest(key),branch,json.dumps(observed.files),observed.observed_at))
             # Upgrade an unconsumed legacy GitHub receipt only with new observation.
-            if observed is not None:
+            if observed is not None or attestation is not None:
                 existing = self.db.execute('SELECT consumed FROM review_receipts WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=?',key).fetchone()
                 if existing:
                     if existing[0] != 0:
@@ -145,6 +157,9 @@ class EvidenceGate:
             if key[-1].startswith('github:') and not self.db.execute(
                     'SELECT 1 FROM github_review_observations WHERE receipt_key=?',(digest(key),)).fetchone():
                 raise PermissionError('Independent GitHub review observation required')
+            if self.authorities.required(project,'tests') and not self.db.execute(
+                    'SELECT 1 FROM authenticated_reviews WHERE receipt_key=?',(digest(key),)).fetchone():
+                raise PermissionError('Authenticated test receipt required')
             n = self.db.execute('UPDATE review_receipts SET consumed=1 WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=? AND consumed=0', key).rowcount
             if n != 1:
                 raise PermissionError('Matching independent receipt required')
