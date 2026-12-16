@@ -147,17 +147,33 @@ class GitHubObserver:
             raise ValueError('Empty GitHub tree unsupported')
         return leaves
 
-    def observe(self, repository_id, workspace, branch, base, proposed):
+    def observe_head(self, repository_id, workspace, branch):
+        """Read the same immutable repository/ref twice; not an atomic remote lock."""
+        if not isinstance(branch,str) or not BRANCH.fullmatch(branch):
+            raise ValueError('Simple branch name required')
+        start = time.monotonic()
+        name = self._identity(repository_id,workspace)
+        head = self._head('/repos/'+name,branch)
+        if (self._identity(repository_id,workspace) != name
+                or self._head('/repos/'+name,branch) != head
+                or time.monotonic()-start > MAX_AGE):
+            raise PermissionError('Unstable or expired ref observation')
+        return head
+
+    def observe(self, repository_id, workspace, branch, base, proposed, *, published=False):
         """Require one direct non-merge child, full tree delta and unchanged observed ref."""
         if not isinstance(branch,str) or not BRANCH.fullmatch(branch):
             raise ValueError('Simple branch name required')
         _sha(base); _sha(proposed)
         if base == proposed:
             raise ValueError('Distinct revisions required')
+        if type(published) is not bool:
+            raise ValueError('Invalid observation phase')
+        expected_ref = proposed if published else base
         start = time.monotonic()
         name = self._identity(repository_id,workspace)
         prefix = '/repos/'+name
-        if self._head(prefix,branch) != base:
+        if self._head(prefix,branch) != expected_ref:
             raise PermissionError('Expected head changed')
         base_tree,_ = self._commit(prefix,base)
         final_tree,parents = self._commit(prefix,proposed)
@@ -173,7 +189,7 @@ class GitHubObserver:
             if any(item is not None and item[1] not in ('100644','100755')
                    for item in (old.get(path),new.get(path))):
                 raise PermissionError('Special file mutation unsupported')
-        if self._identity(repository_id,workspace) != name or self._head(prefix,branch) != base:
+        if self._identity(repository_id,workspace) != name or self._head(prefix,branch) != expected_ref:
             raise PermissionError('Repository or ref changed during observation')
         if time.monotonic()-start > MAX_AGE:
             raise PermissionError('GitHub observation expired')

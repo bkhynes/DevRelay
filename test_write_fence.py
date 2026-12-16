@@ -38,8 +38,9 @@ class WriteFenceTests(unittest.TestCase):
         return self.w.admit('p','r','worker',self.lease,observer=self.observer)
 
     def resolve(self, **changes):
-        options=dict(observed_repository_id='github:123',observed_head='a'*40,
-                     worker_stopped=True,no_pending_write=True)
+        head=changes.pop('observed_head','a'*40)
+        self.fixture.data[ROOT+'/git/ref/heads/main']['object']['sha']=head
+        options=dict(observer=self.observer,worker_stopped=True,no_pending_write=True)
         options.update(changes)
         return self.w.resolve('p','r',**options)
 
@@ -97,8 +98,7 @@ class WriteFenceTests(unittest.TestCase):
         try:
             with self.assertRaises(sqlite3.IntegrityError):
                 second.writes.prepare('p','u','other',lease,'r2',**dict(self.args,files=['b.py']))
-            self.assertEqual(second.writes.resolve('p','r',observed_repository_id='github:123',
-                observed_head='a'*40,worker_stopped=True,no_pending_write=True),'cancelled')
+            self.assertEqual(second.writes.resolve('p','r',observer=self.observer,worker_stopped=True,no_pending_write=True),'cancelled')
             second.writes.prepare('p','u','other',lease,'r2',**dict(self.args,files=['b.py']))
         finally:
             second.close()
@@ -153,3 +153,109 @@ class WriteFenceTests(unittest.TestCase):
             return value._replace(observed_at=value.observed_at-100)
         with patch.object(self.observer,'observe',side_effect=old):
             with self.assertRaises(PermissionError): self.admit()
+
+    def test_execution_defaults_disabled_and_nested_denied(self):
+        self.prepare(); self.admit()
+        with self.assertRaises(PermissionError):
+            self.w.execute('p','r','worker',self.lease)
+        with self.s.bridge.transaction():
+            with self.assertRaises(PermissionError):
+                self.w.execute('p','r','worker',self.lease,atomic_executor=lambda **kw: True,execution_authorized=True)
+        self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM write_executions').fetchone()[0],0)
+
+    def test_atomic_executor_compare_and_swap_and_no_retry(self):
+        import time
+        self.prepare(); self.admit()
+        # Separate database emulates provider-side atomic expected-head mutation.
+        remote=sqlite3.connect(self.db.parent/'synthetic-provider.db',isolation_level=None)
+        try:
+            remote.execute('CREATE TABLE refs(repo,branch,head,PRIMARY KEY(repo,branch))')
+            remote.execute("INSERT INTO refs VALUES ('github:123','main',?)",('a'*40,))
+            calls=[]
+            def cas(**kw):
+                calls.append(kw)
+                self.assertGreater(kw['deadline'],time.time())
+                audit=sqlite3.connect(self.db)
+                try:
+                    self.assertEqual(audit.execute('SELECT state FROM write_executions').fetchone()[0],'pending')
+                finally:
+                    audit.close()
+                count=remote.execute('UPDATE refs SET head=? WHERE repo=? AND branch=? AND head=?',
+                                     (kw['proposed_head'],kw['repository_id'],kw['branch'],kw['expected_head'])).rowcount
+                return count==1
+            result=self.w.execute('p','r','worker',self.lease,atomic_executor=cas,execution_authorized=True)
+            self.assertEqual(result['execution'],'returned')
+            self.assertFalse(result['resolved'])
+            self.assertEqual(remote.execute('SELECT head FROM refs').fetchone()[0],'b'*40)
+            with self.assertRaises(PermissionError):
+                self.w.execute('p','r','worker',self.lease,atomic_executor=cas,execution_authorized=True)
+            self.assertEqual(len(calls),1)
+            with self.assertRaises(PermissionError): self.w.require_clear('p','t')
+            self.assertEqual(self.resolve(observed_head='b'*40),'observed_proposed')
+        finally:
+            remote.close()
+
+    def test_uncertain_executor_failure_retains_lock(self):
+        self.prepare(); self.admit()
+        def lost(**kw):
+            raise TimeoutError('synthetic loss')
+        result=self.w.execute('p','r','worker',self.lease,atomic_executor=lost,execution_authorized=True)
+        self.assertEqual(result['execution'],'uncertain')
+        second=Service(self.db)
+        try:
+            with self.assertRaises(PermissionError):
+                second.writes.execute('p','r','worker',self.lease,atomic_executor=lost,execution_authorized=True)
+            with self.assertRaises(PermissionError): second.writes.require_clear('p','t')
+        finally: second.close()
+
+    def test_executor_rejects_stale_receipt_and_revocation(self):
+        self.prepare(); self.admit()
+        self.s.db.execute('UPDATE write_observations SET observed_at=0')
+        calls=[]
+        with self.assertRaises(PermissionError):
+            self.w.execute('p','r','worker',self.lease,atomic_executor=lambda **kw: calls.append(kw),execution_authorized=True)
+        import time
+        self.s.db.execute('UPDATE write_observations SET observed_at=?',(time.time(),))
+        self.s.revoke_grant('p','worker')
+        with self.assertRaises(PermissionError):
+            self.w.execute('p','r','worker',self.lease,atomic_executor=lambda **kw: calls.append(kw),execution_authorized=True)
+        self.assertEqual(calls,[])
+
+    def test_crash_marker_survives_and_no_replay(self):
+        self.prepare(); self.admit()
+        def crash(**kw):
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.w.execute('p','r','worker',self.lease,atomic_executor=crash,execution_authorized=True)
+        self.assertEqual(self.s.db.execute('SELECT state FROM write_executions').fetchone()[0],'pending')
+        with self.assertRaises(PermissionError):
+            self.w.execute('p','r','worker',self.lease,atomic_executor=crash,execution_authorized=True)
+        with self.assertRaises(PermissionError): self.w.require_clear('p','t')
+
+    def test_resolution_requires_observer_and_stable_head(self):
+        self.prepare(); self.admit()
+        with self.assertRaises(TypeError):
+            self.w.resolve('p','r',observed_repository_id='github:123',observed_head='a'*40,
+                           worker_stopped=True,no_pending_write=True)
+        self.fixture.data['/repositories/123']['id']=999
+        with self.assertRaises(PermissionError): self.resolve()
+        self.fixture.data['/repositories/123']['id']=123
+        self.assertEqual(self.resolve(),'cancelled')
+        self.assertEqual(self.s.db.execute('SELECT observed_head FROM write_resolutions').fetchone()[0],'a'*40)
+
+    def test_provider_cas_conflict_never_overwrites_new_head(self):
+        self.prepare(); self.admit()
+        remote=sqlite3.connect(self.db.parent/'synthetic-provider.db',isolation_level=None)
+        try:
+            remote.execute('CREATE TABLE refs(repo,branch,head,PRIMARY KEY(repo,branch))')
+            remote.execute("INSERT INTO refs VALUES ('github:123','main',?)",('c'*40,))
+            def cas(**kw):
+                return remote.execute('UPDATE refs SET head=? WHERE repo=? AND branch=? AND head=?',
+                                      (kw['proposed_head'],kw['repository_id'],kw['branch'],kw['expected_head'])).rowcount==1
+            result=self.w.execute('p','r','worker',self.lease,atomic_executor=cas,execution_authorized=True)
+            self.assertEqual(result['execution'],'uncertain')
+            self.assertEqual(remote.execute('SELECT head FROM refs').fetchone()[0],'c'*40)
+            with self.assertRaises(PermissionError): self.resolve(observed_head='c'*40)
+            with self.assertRaises(PermissionError): self.w.require_clear('p','t')
+        finally:
+            remote.close()

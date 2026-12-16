@@ -2,6 +2,8 @@ import pathlib
 import tempfile
 import unittest
 from service import Service
+from github_observer import GitHubObserver
+from test_github_observer import Fixture, ROOT, B, T, U, X, Y
 
 
 class ServiceTests(unittest.TestCase):
@@ -55,7 +57,14 @@ class ServiceTests(unittest.TestCase):
         self.s.call(self.a,'p','handback',task='t',lease=lease,evidence=evidence)
         with self.assertRaisesRegex(ValueError,'Independent'): self.s.call(self.a,'p','verify',task='t',evidence=tests)
         with self.assertRaises(PermissionError): self.s.call(self.b,'p','verify',task='t',evidence=tests)
-        self.s.evidence.record_review('p','t','chatgpt',tests,independently_observed=True)
+        fixture=Fixture()
+        fixture.data['/repositories/123']['full_name']='example/p'
+        fixture.data[ROOT+'/git/ref/heads/main']['object']['sha']=B
+        for tree,sha in ((T,X),(U,Y)):
+            fixture.data[ROOT+'/git/trees/'+tree+'?recursive=1']['tree']=[fixture.file('x.py',sha)]
+        fixture.data={k.replace(ROOT,'/repos/example/p'):v for k,v in fixture.data.items()}
+        self.s.evidence.record_review('p','t','chatgpt',tests,independently_observed=True,
+                                      observer=GitHubObserver(fixture),branch='main')
         self.s.call(self.b,'p','verify',task='t',evidence=tests)
         self.assertEqual(self.s.call(self.a,'p','status')[0]['status'],'verified')
 

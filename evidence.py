@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 import time
+import math
+from github_observer import GitHubObserver, Observation, MAX_AGE
 from bridge import ident, SHA
 from lease_policy import workspace_key
 from snapshot_observer import SnapshotObserver
@@ -20,6 +22,8 @@ class EvidenceGate:
         self.bridge, self.db = bridge, bridge.db
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS repository_bindings(project TEXT PRIMARY KEY REFERENCES project_owners(project), repository_id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS github_review_observations(receipt_key TEXT PRIMARY KEY,
+          branch TEXT NOT NULL, files TEXT NOT NULL, observed_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS review_receipts(project TEXT NOT NULL, task TEXT NOT NULL, reviewer TEXT NOT NULL, lease_digest TEXT NOT NULL, report_digest TEXT NOT NULL, review_digest TEXT NOT NULL, grant_event INTEGER NOT NULL, repository_id TEXT NOT NULL, observed_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project,task,reviewer,lease_digest,review_digest,grant_event));
         ''')
 
@@ -91,17 +95,56 @@ class EvidenceGate:
             self.snapshots.require_pair(project,task,lease_digest,base,final)
         return (project, task, reviewer, lease_digest, digest(report), digest(evidence), grant[1], repo)
 
-    def record_review(self, project, task, reviewer, evidence, *, independently_observed):
-        """Operator attests actual observed revision/test evidence; not a test runner."""
+    def record_review(self, project, task, reviewer, evidence, *, independently_observed,
+                      observer=None, branch=None):
+        """Operator attests executed tests; GitHub revisions require independent read evidence."""
         if independently_observed is not True:
             raise PermissionError('Independent observation required')
         with self.bridge.transaction():
             key = self._identity(project,task,reviewer,evidence)
+            if key[-1].startswith('github:'):
+                if type(observer) is not GitHubObserver:
+                    raise PermissionError('GitHub observer required')
+                workspace = self.db.execute('SELECT workspace FROM repository_bindings WHERE project=?',
+                                            (project,)).fetchone()[0]
+                spec = json.loads(self.db.execute('SELECT spec FROM tasks WHERE project=? AND id=?',
+                                                  (project,task)).fetchone()[0])
+        observed = None
+        if key[-1].startswith('github:'):
+            observed = observer.observe(key[-1],workspace,branch,evidence['base_sha'],
+                                        evidence['final_sha'],published=True)
+        with self.bridge.transaction():
+            if key != self._identity(project,task,reviewer,evidence):
+                raise PermissionError('Review identity changed during observation')
+            if observed is not None:
+                if (type(observed) is not Observation or
+                        observed[:4] != (key[-1],branch,evidence['base_sha'],evidence['final_sha']) or
+                        not set(observed.files).issubset(spec['files']) or not observed.files or
+                        not math.isfinite(observed.observed_at) or
+                        not 0 <= time.time()-observed.observed_at <= MAX_AGE):
+                    raise PermissionError('Exact fresh review observation required')
+                writes = self.db.execute("SELECT branch,proposed_head FROM write_intents WHERE project=? AND task=? AND lease_digest=? AND state='observed_proposed'",
+                                         (project,task,key[3])).fetchall()
+                if writes and writes != [(branch,evidence['final_sha'])]:
+                    raise PermissionError('Review does not match resolved write')
+                self.db.execute('INSERT INTO github_review_observations VALUES (?,?,?,?)',
+                                (digest(key),branch,json.dumps(observed.files),observed.observed_at))
+            # Upgrade an unconsumed legacy GitHub receipt only with new observation.
+            if observed is not None:
+                existing = self.db.execute('SELECT consumed FROM review_receipts WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=?',key).fetchone()
+                if existing:
+                    if existing[0] != 0:
+                        raise PermissionError('Review already consumed')
+                    self.db.execute('UPDATE review_receipts SET observed_at=? WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=?',(time.time(),*key))
+                    return
             self.db.execute('INSERT INTO review_receipts VALUES (?,?,?,?,?,?,?,?,?,0)', (*key,time.time()))
 
     def verify(self, project, task, reviewer, evidence):
         with self.bridge.transaction():
             key = self._identity(project,task,reviewer,evidence)
+            if key[-1].startswith('github:') and not self.db.execute(
+                    'SELECT 1 FROM github_review_observations WHERE receipt_key=?',(digest(key),)).fetchone():
+                raise PermissionError('Independent GitHub review observation required')
             n = self.db.execute('UPDATE review_receipts SET consumed=1 WHERE project=? AND task=? AND reviewer=? AND lease_digest=? AND report_digest=? AND review_digest=? AND grant_event=? AND repository_id=? AND consumed=0', key).rowcount
             if n != 1:
                 raise PermissionError('Matching independent receipt required')
