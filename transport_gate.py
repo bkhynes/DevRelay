@@ -6,6 +6,7 @@ from bridge import ident
 from admission import packet_key
 from attestations import active_authority,current_receipt
 from wire_request import serialize,wire_digest
+from grok_tls import GrokTLS, Usage, observe_price
 
 
 class TransportGate:
@@ -49,6 +50,38 @@ class TransportGate:
             raise PermissionError('Current authenticated budget, quote and lease required')
         return wd,min(row[2],row[4],row[7],now+30)
 
+    def execute_grok(self,owner,packet,wire,*,credential=None,input_upper=None,output_upper=None,
+                     authorized=False,metadata_authorized=False):
+        """Explicit Grok path: read model prices, then recheck and admit exact wire.
+        No default activation; approved token bounds are operator estimates, not a
+        provider-guaranteed ceiling. Independent billing remains mandatory.
+        """
+        ident(owner)
+        if self.db.in_transaction or authorized is not True or metadata_authorized is not True:
+            raise PermissionError('Explicit Grok inference and metadata authorization required')
+        packet_key(packet)
+        if packet['provider']!='grok':
+            raise ValueError('Grok packet required')
+        packet=dict(packet)
+        with self.bridge.transaction():
+            self._check(owner,packet,wire,'reserved')
+        pricing=observe_price(packet['model'],credential,authorized=True)
+        adapter=GrokTLS(packet,live_authorized=True,price=pricing,
+                       input_upper=input_upper,output_upper=output_upper)
+        result=self.execute(owner,packet,wire,credential=credential,adapter=adapter,authorized=True)
+        if result['outcome']=='returned' and adapter.observation is not None:
+            result=dict(result,advisory=adapter.observation.text,verified=False,
+                        native_response_id=adapter.observation.response_id)
+        return result
+
+    def _grok_quote(self,owner,packet,adapter):
+        if type(adapter) is GrokTLS:
+            row=self.db.execute('SELECT reserved FROM spend_requests WHERE owner=? AND request_id=?',
+                                (owner,packet['request_id'])).fetchone()
+            if not row:
+                raise PermissionError('Reserved request required')
+            adapter.validate_reservation(packet,row[0])
+
     def execute(self,owner,packet,wire,*,credential=None,adapter=None,authorized=False):
         ident(owner)
         if self.db.in_transaction or authorized is not True or not callable(adapter):
@@ -60,12 +93,14 @@ class TransportGate:
         packet=dict(packet)
         with self.bridge.transaction():
             wd,_=self._check(owner,packet,wire,'reserved')
+            self._grok_quote(owner,packet,adapter)
             self.admission.admit_serialized(owner,packet,wire)
             self.db.execute('INSERT INTO transport_attempts VALUES (?,?,?,?,?)',
                             (owner,packet['request_id'],wd,'pending',time.time()))
         # The marker is durable before any callback. A crash leaves the hold.
         with self.bridge.transaction():
             _,deadline=self._check(owner,packet,wire,'dispatched')
+            self._grok_quote(owner,packet,adapter)
             headers=dict(wire.headers)
             if packet['provider']=='claude':
                 headers['x-api-key']=credential
@@ -80,6 +115,17 @@ class TransportGate:
                     outcome='returned'
             except Exception:
                 pass
+            if type(adapter) is GrokTLS and type(adapter.observation) is Usage:
+                observation=adapter.observation
+                # Persist bounded native metadata only. Neither proposal text nor credential is stored.
+                if self.db.execute('SELECT 1 FROM grok_native_usage WHERE response_id=?',
+                                   (observation.response_id,)).fetchone():
+                    outcome='unknown'
+                else:
+                    self.db.execute('INSERT INTO grok_native_usage VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                                    (owner,packet['request_id'],observation.response_id,packet_key(packet),
+                                     wd,observation.model,observation.input_tokens,observation.output_tokens,
+                                     observation.cost_ticks,observation.cost_micro_ceiling,time.time()))
             self.db.execute('UPDATE transport_attempts SET state=? WHERE owner=? AND request_id=?',
                             (outcome,owner,packet['request_id']))
             if outcome=='unknown':

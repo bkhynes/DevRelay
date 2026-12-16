@@ -24,6 +24,11 @@ class BudgetLedger:
           project TEXT NOT NULL, task TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
           packet_digest TEXT NOT NULL, lease_digest TEXT NOT NULL, reserved INTEGER NOT NULL, actual INTEGER,
           state TEXT NOT NULL, PRIMARY KEY(owner,request_id));
+        CREATE TABLE IF NOT EXISTS grok_native_usage(owner TEXT NOT NULL, request_id TEXT NOT NULL,
+          response_id TEXT NOT NULL UNIQUE, packet_digest TEXT NOT NULL, wire_digest TEXT NOT NULL,
+          model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+          cost_ticks INTEGER NOT NULL, cost_micro INTEGER NOT NULL, observed_at REAL NOT NULL,
+          PRIMARY KEY(owner,request_id), FOREIGN KEY(owner,request_id) REFERENCES spend_requests(owner,request_id));
         CREATE TABLE IF NOT EXISTS spend_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           owner TEXT NOT NULL, request_id TEXT, event TEXT NOT NULL, amount INTEGER, at REAL NOT NULL);
         ''')
@@ -33,7 +38,10 @@ class BudgetLedger:
                         (owner, request, event, value, time.time()))
 
     def _usage(self, owner):
-        return self.db.execute("SELECT COALESCE(SUM(CASE WHEN state='settled' THEN actual WHEN state='cancelled' THEN 0 ELSE reserved END),0) FROM spend_requests WHERE owner=?", (owner,)).fetchone()[0]
+        return self.db.execute("""SELECT COALESCE(SUM(CASE WHEN r.state='settled' THEN r.actual
+            WHEN r.state='cancelled' THEN 0 ELSE MAX(r.reserved,COALESCE(g.cost_micro,0)) END),0)
+            FROM spend_requests r LEFT JOIN grok_native_usage g ON g.owner=r.owner AND g.request_id=r.request_id
+            WHERE r.owner=?""", (owner,)).fetchone()[0]
 
     def set_cap(self, owner, cap):
         """Explicit operator-approved cumulative ceiling; never automatically resets."""
@@ -101,6 +109,14 @@ class BudgetLedger:
                     if (not observed or observed[0] != actual or
                             not current_receipt(self.db,project,'usage',observed[1],fresh=True)):
                         raise PermissionError('Authenticated usage receipt required')
+            if action == 'settle':
+                native=self.db.execute('SELECT response_id,cost_micro FROM grok_native_usage WHERE owner=? AND request_id=?',
+                                       (owner,request_id)).fetchone()
+                if native:
+                    receipt=self.db.execute('SELECT receipt_id FROM usage_observations WHERE owner=? AND request_id=?',
+                                            (owner,request_id)).fetchone()
+                    if not receipt or receipt[0]!=native[0] or actual<native[1]:
+                        raise PermissionError('Independent settlement must match native response and cost floor')
             # Record real cost even if above estimate; the overage blocks further reservations.
             target = {'dispatch':'dispatched', 'unknown':'unknown', 'settle':'settled', 'cancel':'cancelled'}[action]
             self.db.execute('UPDATE spend_requests SET state=?,actual=? WHERE owner=? AND request_id=?', (target, actual, owner, request_id))
