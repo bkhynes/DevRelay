@@ -212,7 +212,7 @@ class Service:
                     raise PermissionError('Access denied')
                 # Mailbox sends have no task/lease mutation; do not expire unrelated projects.
                 return self._execute(project,actor,'send',**args)
-            allowed = {'status', 'inbox','dashboard','dashboard_recovery'}
+            allowed = {'status', 'inbox','dashboard','dashboard_recovery','dashboard_activity','dashboard_view'}
             if role != 'reader':
                 allowed.add('send')
             if role in ('worker', 'peer'):
@@ -225,6 +225,12 @@ class Service:
             if operation=='dashboard':
                 if set(args)-{'after','limit'}: raise ValueError('Unexpected arguments')
                 return self.dashboard.snapshot(project,actor,**args)
+            if operation=='dashboard_activity':
+                if set(args)-{'before','limit'}: raise ValueError('Unexpected arguments')
+                return self.dashboard.activity(project,**args)
+            if operation=='dashboard_view':
+                if set(args)-{'after','limit'}: raise ValueError('Unexpected arguments')
+                return self.dashboard.view(project,actor,**args)
             if operation=='dashboard_recovery':
                 if set(args)-{'kind','after','limit'}: raise ValueError('Unexpected arguments')
                 return self.dashboard.recovery(project,actor,**args)

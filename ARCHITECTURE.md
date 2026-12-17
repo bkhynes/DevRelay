@@ -94,5 +94,11 @@ mcp_provision.py is a trusted operator-only CLI/helper, not an MCP tool. It crea
 
 mcp_interop.py is a disposable offline, provider-neutral local acceptance harness. Two independent synthetic clients use generated configuration and scoped tokens, challenge/reply, recipient isolation, identical replay, protocol-confirmed revocation and surviving-peer checks. It reports no actual Claude/ChatGPT session and no provider requests. DR-005b2 and DR-006 live client acceptance remain outstanding.
 
+## Local interactive dashboard and measurements
+
+DR-008b adds dashboard_console.py, a trusted local interactive terminal client, not a remote web endpoint. It uses the existing authenticated Service project selector and read-only dashboard_view, dashboard_activity and dashboard_recovery operations; no arbitrary operation or identity input. Current permission is checked on every request, finance remains separate, and scoped MCP credentials are denied. Overview combines snapshot, activity and measurements within the service transaction. Protected paths and sanitized output are mandatory; terminal output remains private.
+
+SQLite triggers record task creation/actual status transitions in the same transaction, with project-local sequence keys, bounded 1,000-event retention per project, no backfill or projected-expiry writes and no payload, lease, path or evidence. The activity page is newest first with bounded keyset cursor. Measurements use paired retained endpoints for ready-to-claim, active-to-handback and active-to-reconcile; report actual sample count and mean wall-clock seconds, null if unknown, exclude negative intervals. Console adds monotonic local read latency. Neither establishes independent execution, global availability, quantitative speedup or admission authority. Browser session boundary, external scheduling acceptance and operator recovery remain future work.
+
 ## Public onboarding
 Use synthetic example projects and agent IDs in docs and tests. Do not register real projects in source or commit local DB files, environment files, API keys, tokens, actual messages or private repository details. No hosting stack is selected yet; choose one only after evaluating authorization, durable storage, costs and operational constraints.

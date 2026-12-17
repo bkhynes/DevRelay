@@ -7,6 +7,7 @@ PAGE_SIZE=10
 MAX_PAGE=50
 TASK_STATES=('ready','active','reported','verified','reconcile')
 RECOVERY_KINDS=('leases','writes','tests','spend')
+ACTIVITY_RETENTION=1000
 
 
 def page_args(after,limit):
@@ -28,6 +29,64 @@ class Dashboard:
         self.db.execute('''CREATE TABLE IF NOT EXISTS dashboard_finance_grants(
             project TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(project,actor),
             FOREIGN KEY(project,actor) REFERENCES grants(project,actor) ON DELETE CASCADE)''')
+        # Project-local sequence numbers never reveal activity in another project.
+        # Triggers share the originating transaction; no backfilled or fabricated history.
+        self.db.executescript(f"""CREATE TABLE IF NOT EXISTS dashboard_activity(
+            project TEXT NOT NULL REFERENCES projects(id), seq INTEGER NOT NULL,
+            task TEXT NOT NULL, previous_state TEXT, state TEXT NOT NULL, at REAL NOT NULL,
+            PRIMARY KEY(project,seq));
+        CREATE TRIGGER IF NOT EXISTS dashboard_task_created AFTER INSERT ON tasks BEGIN
+            INSERT INTO dashboard_activity VALUES (NEW.project,
+                (SELECT COALESCE(MAX(seq),0)+1 FROM dashboard_activity WHERE project=NEW.project),
+                NEW.id,NULL,NEW.status,(julianday('now')-2440587.5)*86400.0);
+            DELETE FROM dashboard_activity WHERE project=NEW.project AND seq<=
+                (SELECT MAX(seq)-{ACTIVITY_RETENTION} FROM dashboard_activity WHERE project=NEW.project);
+        END;
+        CREATE TRIGGER IF NOT EXISTS dashboard_task_transition AFTER UPDATE OF status ON tasks
+            WHEN OLD.status IS NOT NEW.status BEGIN
+            INSERT INTO dashboard_activity VALUES (NEW.project,
+                (SELECT COALESCE(MAX(seq),0)+1 FROM dashboard_activity WHERE project=NEW.project),
+                NEW.id,OLD.status,NEW.status,(julianday('now')-2440587.5)*86400.0);
+            DELETE FROM dashboard_activity WHERE project=NEW.project AND seq<=
+                (SELECT MAX(seq)-{ACTIVITY_RETENTION} FROM dashboard_activity WHERE project=NEW.project);
+        END;""")
+
+    def activity(self,project,*,before=None,limit=PAGE_SIZE):
+        if before is not None and (type(before) is not int or not 1<=before<=2**63-1):
+            raise ValueError('Invalid activity cursor')
+        _,limit=page_args(None,limit)
+        rows=self.db.execute("""SELECT seq,task,previous_state,state,at FROM dashboard_activity
+            WHERE project=? AND (? IS NULL OR seq<?) ORDER BY seq DESC LIMIT ?""",
+            (project,before,before,limit+1)).fetchall()
+        return {'project':project,'read_only':True,
+                **page(rows,limit,lambda r:dict(seq=r[0],task=r[1],previous_state=r[2],state=r[3],at=r[4]))}
+
+    def measurements(self,project):
+        # Only durations with both recorded endpoints can be measured. Existing
+        # tasks have no invented history; expired-but-unreconciled state is a projection.
+        rows=self.db.execute("""SELECT seq,task,previous_state,state,at FROM dashboard_activity
+            WHERE project=? ORDER BY seq""",(project,)).fetchall()
+        previous={}
+        spans={'ready_to_claim':[], 'active_to_handback':[], 'active_to_reconcile':[]}
+        kinds={('ready','active'):'ready_to_claim',('active','reported'):'active_to_handback',
+               ('active','reconcile'):'active_to_reconcile'}
+        for _,task,old,state,at in rows:
+            prior=previous.get(task)
+            kind=kinds.get((old,state))
+            if kind and prior and prior[0]==old and at>=prior[1]:
+                spans[kind].append(at-prior[1])
+            previous[task]=(state,at)
+        return {'scope':'project_only','history':'recorded_since_installation',
+                'retained_events':len(rows),'older_events_pruned':bool(rows and rows[0][0]>1),
+                'intervals':{key:{'samples':len(values),
+                                  'mean_seconds':round(sum(values)/len(values),3) if values else None}
+                             for key,values in spans.items()}}
+
+    def view(self,project,actor,*,after=None,limit=PAGE_SIZE):
+        return {'snapshot':self.snapshot(project,actor,after=after,limit=limit),
+                'activity':self.activity(project,limit=limit),
+                'measurements':self.measurements(project)}
+
 
     def finance_allowed(self,project,actor):
         return bool(self.db.execute('SELECT 1 FROM dashboard_finance_grants WHERE project=? AND actor=?',

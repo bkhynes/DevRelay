@@ -1,10 +1,9 @@
 """Generate a private local HTML dashboard report; never serves HTTP or executes jobs."""
 import argparse
 import os
-import stat
 import sys
-from pathlib import Path
 from dashboard import render
+from local_client_files import protected_database
 from provider_credentials import _read
 from service import Service
 
@@ -19,15 +18,7 @@ def main():
     args=parser.parse_args()
     service=None
     try:
-        path=Path(args.db)
-        if not path.is_absolute() or str(path)!=os.path.realpath(path):
-            raise PermissionError('Canonical database path required')
-        info=path.lstat()
-        parent=path.parent.stat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or
-                info.st_mode&0o077 or info.st_nlink!=1 or
-                parent.st_uid!=os.geteuid() or parent.st_mode&0o077):
-            raise PermissionError('Protected database required')
+        path=protected_database(args.db)
         if os.path.samefile(path,args.token_file):
             raise PermissionError('Distinct credential file required')
         token=_read(args.token_file)

@@ -3,7 +3,7 @@ Develop together. Deliver faster.
 
 Project-neutral local coordination prototype. Claude is the first planned live integration, followed by ChatGPT and Grok. The existing Grok mock contract is retained; a concrete operator-only Grok TLS/native pricing and usage adapter has been tested with synthetic connections and responses, not live account access. The common SQLite mailbox allows any registered participant to initiate or receive messages; it is not a network or authentication service. Provider adapters return unverified proposals, not executed code.
 
-Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 213 tests passed in the latest local regression run (including twelve new local provisioning and interoperability regressions). No provider network requests, real credentials, or costs were incurred. Run python mcp_interop.py for the disposable two-client probe; see CLAUDE_SETUP.md for the trusted operator provisioning helper.
+Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 224 tests passed in the latest local regression run (including eleven new dashboard console/activity regressions). No provider network requests, real credentials, or costs were incurred. Run python mcp_interop.py for the disposable two-client probe; see CLAUDE_SETUP.md for the trusted operator provisioning helper.
 
 ## Resume development (any AI agent or human)
 
@@ -13,6 +13,6 @@ Read [AGENTS.md](AGENTS.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [ARCHITECTU
 
 ## Local dashboard report
 
-The read-only project dashboard foundation is available via authenticated Service calls and a static local HTML report. See [DASHBOARD_SETUP.md](DASHBOARD_SETUP.md). Finance visibility requires separate explicit operator permission; recovery items are informational only. No hosted dashboard or live execution is enabled.
+The read-only project dashboard foundation is available via authenticated Service calls, a static local HTML report and an interactive trusted local terminal console (dashboard_console.py) with project navigation, activity, manual refresh, recovery and measured state intervals. See [DASHBOARD_SETUP.md](DASHBOARD_SETUP.md). Finance visibility requires separate explicit operator permission; recovery items are informational only. No hosted dashboard or live execution is enabled.
 
 Licensed under Apache-2.0. See LICENSE.
