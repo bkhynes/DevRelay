@@ -15,6 +15,7 @@ from dashboard import Dashboard, page_args, page
 
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
 ROLES = {'reader', 'worker', 'reviewer', 'peer'}
+DASHBOARD_OPS = {'dashboard','dashboard_recovery','dashboard_activity','dashboard_view'}
 
 
 class TransactionalBridge(Bridge):
@@ -48,6 +49,12 @@ class Service:
         CREATE TABLE IF NOT EXISTS mcp_credential_scopes(digest TEXT PRIMARY KEY REFERENCES credentials(digest) ON DELETE CASCADE,
           project TEXT NOT NULL REFERENCES project_owners(project));
         CREATE TABLE IF NOT EXISTS grants(project TEXT REFERENCES project_owners(project), actor TEXT REFERENCES principals(actor), role TEXT NOT NULL, PRIMARY KEY(project,actor));
+        CREATE TABLE IF NOT EXISTS dashboard_credentials(
+          digest TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES principals(actor), expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS dashboard_credential_projects(
+          digest TEXT NOT NULL REFERENCES dashboard_credentials(digest) ON DELETE CASCADE,
+          project TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(digest,project),
+          FOREIGN KEY(project,actor) REFERENCES grants(project,actor) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS lease_reconciliations(project TEXT NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL, lease_digest TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL, at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS grant_events(project TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, at REAL NOT NULL);
         ''')
@@ -102,7 +109,10 @@ class Service:
             raise ValueError('Invalid credential TTL')
         token = secrets.token_urlsafe(32)
         with self.bridge.transaction():
-            self.db.execute('INSERT INTO credentials VALUES (?,?,?)', (self._digest(token), actor, time.time()+ttl))
+            digest=self._digest(token)
+            if self.db.execute('SELECT 1 FROM dashboard_credentials WHERE digest=?',(digest,)).fetchone():
+                raise ValueError('Credential collision')
+            self.db.execute('INSERT INTO credentials VALUES (?,?,?)', (digest, actor, time.time()+ttl))
         return token
 
     def issue_mcp_token(self,actor,project,ttl=3600):
@@ -115,6 +125,34 @@ class Service:
                 raise PermissionError('Current project membership required')
             token=self.issue_token(actor,ttl)
             self.db.execute('INSERT INTO mcp_credential_scopes VALUES (?,?)',(self._digest(token),project))
+            return token
+
+    def issue_dashboard_token(self,actor,projects,ttl=3600):
+        """Operator-only read capability pinned to an explicit set of current grants."""
+        ident(actor)
+        if not isinstance(projects,(tuple,list)) or not 1<=len(projects)<=50:
+            raise ValueError('Specify one to 50 projects')
+        projects=[ident(project) for project in projects]
+        if len(set(projects))!=len(projects):
+            raise ValueError('Duplicate project')
+        with self.bridge.transaction():
+            for project in projects:
+                if not self.db.execute("""SELECT 1 FROM grants g JOIN principals a ON a.actor=g.actor
+                    JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
+                    WHERE g.project=? AND g.actor=?""",(project,actor)).fetchone():
+                    raise PermissionError('Current project membership required')
+            if type(ttl) is not int or not 1<=ttl<=86400:
+                raise ValueError('Invalid credential TTL')
+            token=secrets.token_urlsafe(32)
+            digest=self._digest(token)
+            # Separate credential store: older service versions must not interpret
+            # these as ordinary actor credentials, even in a mixed-version process.
+            if self.db.execute('SELECT 1 FROM credentials WHERE digest=?',(digest,)).fetchone():
+                raise ValueError('Credential collision')
+            self.db.execute('INSERT INTO dashboard_credentials VALUES (?,?,?)',
+                            (digest,actor,time.time()+ttl))
+            self.db.executemany('INSERT INTO dashboard_credential_projects VALUES (?,?,?)',
+                                [(digest,project,actor) for project in projects])
             return token
 
     def mcp_access(self,token,project):
@@ -132,7 +170,9 @@ class Service:
 
     def revoke_token(self, token):
         with self.bridge.transaction():
-            self.db.execute('DELETE FROM credentials WHERE digest=?', (self._digest(token),))
+            digest=self._digest(token)
+            self.db.execute('DELETE FROM credentials WHERE digest=?',(digest,))
+            self.db.execute('DELETE FROM dashboard_credentials WHERE digest=?',(digest,))
 
     @staticmethod
     def _digest(token):
@@ -165,22 +205,35 @@ class Service:
         """Read-only paginated project selector; derive actor and owner from credential."""
         after,limit=page_args(after,limit)
         with self.bridge.transaction():
-            principal=self.db.execute("""SELECT a.actor,a.owner FROM credentials c
+            principal=self.db.execute("""WITH client_credentials AS (
+                SELECT digest,actor,expires,0 AS dashboard_only FROM credentials
+                UNION ALL SELECT digest,actor,expires,1 FROM dashboard_credentials)
+                SELECT a.actor,a.owner,c.digest,c.dashboard_only FROM client_credentials c
                 JOIN principals a ON a.actor=c.actor WHERE c.digest=? AND c.expires>?
                 AND NOT EXISTS(SELECT 1 FROM mcp_credential_scopes m WHERE m.digest=c.digest)""",
                 (self._digest(token),time.time())).fetchone()
             if not principal:
                 raise PermissionError('Access denied')
             rows=self.db.execute("""SELECT p.project,g.role FROM project_owners p JOIN grants g ON g.project=p.project
-                WHERE g.actor=? AND p.owner=? AND p.project>? ORDER BY p.project LIMIT ?""",
-                (*principal,after,limit+1)).fetchall()
+                WHERE g.actor=? AND p.owner=? AND p.project>?
+                AND (?=0
+                     OR EXISTS(SELECT 1 FROM dashboard_credential_projects d
+                               WHERE d.digest=? AND d.project=p.project AND d.actor=g.actor))
+                ORDER BY p.project LIMIT ?""",
+                (principal[0],principal[1],after,principal[3],principal[2],limit+1)).fetchall()
             return page(rows,limit,lambda r:dict(project=r[0],role=r[1]))
 
     def call(self, token, project, operation, **args):
         """Atomic authorization and operation. Identity is never accepted in args."""
         ident(project)
         with self.bridge.transaction():
-            row = self.db.execute('''SELECT a.actor,g.role,m.project FROM credentials c
+            row = self.db.execute('''WITH client_credentials AS (
+                SELECT digest,actor,expires,0 AS dashboard_only FROM credentials
+                UNION ALL SELECT digest,actor,expires,1 FROM dashboard_credentials)
+                SELECT a.actor,g.role,m.project,c.dashboard_only,
+                EXISTS(SELECT 1 FROM dashboard_credential_projects d WHERE d.digest=c.digest
+                       AND d.project=g.project AND d.actor=g.actor)
+                FROM client_credentials c
                 JOIN principals a ON a.actor=c.actor JOIN grants g ON g.actor=a.actor
                 JOIN project_owners p ON p.project=g.project AND p.owner=a.owner
                 LEFT JOIN mcp_credential_scopes m ON m.digest=c.digest
@@ -188,7 +241,9 @@ class Service:
                 (self._digest(token), time.time(), project)).fetchone()
             if not row:
                 raise PermissionError('Access denied')
-            actor, role, scope = row
+            actor, role, scope, dashboard_only, dashboard_project = row
+            if dashboard_only and (not dashboard_project or operation not in DASHBOARD_OPS or scope is not None):
+                raise PermissionError('Access denied')
             if scope is not None:
                 if scope!=project or operation not in ('status','inbox','send'):
                     raise PermissionError('Access denied')
@@ -212,7 +267,7 @@ class Service:
                     raise PermissionError('Access denied')
                 # Mailbox sends have no task/lease mutation; do not expire unrelated projects.
                 return self._execute(project,actor,'send',**args)
-            allowed = {'status', 'inbox','dashboard','dashboard_recovery','dashboard_activity','dashboard_view'}
+            allowed = {'status','inbox'} | DASHBOARD_OPS
             if role != 'reader':
                 allowed.add('send')
             if role in ('worker', 'peer'):

@@ -9,7 +9,7 @@ from local_client_files import protected_database
 from service import Service
 
 
-def provision(service, actor, project, destination, *, ttl=3600, authorized=False):
+def _provision_file(service, destination, issue, *, authorized=False):
     """Create a new private token file, never overwrite or return the token.
 
     DB commit follows the exclusive file write. On failure the transaction rolls
@@ -18,7 +18,6 @@ def provision(service, actor, project, destination, *, ttl=3600, authorized=Fals
     """
     if authorized is not True or service.db.in_transaction:
         raise PermissionError('Explicit standalone operator provisioning required')
-    ident(actor); ident(project)
     path=os.fspath(destination)
     if (os.name!='posix' or not os.path.isabs(path) or path!=os.path.realpath(path)):
         raise PermissionError('Canonical absolute token path required')
@@ -41,7 +40,7 @@ def provision(service, actor, project, destination, *, ttl=3600, authorized=Fals
         if ds.st_uid!=os.geteuid() or ds.st_mode&0o077:
             raise PermissionError('Owner-only token directory required')
         with service.bridge.transaction():
-            token=service.issue_mcp_token(actor,project,ttl)
+            token=issue()
             fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
             created=True
             try:
@@ -60,7 +59,6 @@ def provision(service, actor, project, destination, *, ttl=3600, authorized=Fals
             finally:
                 os.close(fd)
             os.fsync(directory)
-        return {'configured':True,'project':project,'actor':actor}
     except BaseException:
         if created and inode is not None:
             try:
@@ -72,6 +70,14 @@ def provision(service, actor, project, destination, *, ttl=3600, authorized=Fals
         raise
     finally:
         os.close(directory)
+
+
+def provision(service, actor, project, destination, *, ttl=3600, authorized=False):
+    """Trusted operator creates a project-pinned MCP credential file."""
+    ident(actor); ident(project)
+    _provision_file(service,destination,lambda:service.issue_mcp_token(actor,project,ttl),
+                    authorized=authorized)
+    return {'configured':True,'project':project,'actor':actor}
 
 
 def main():
