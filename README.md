@@ -3,7 +3,7 @@ Develop together. Deliver faster.
 
 Project-neutral local coordination prototype. Claude is the first planned live integration, followed by ChatGPT and Grok. The existing Grok mock contract is retained; a concrete operator-only Grok TLS/native pricing and usage adapter has been tested with synthetic connections and responses, not live account access. The common SQLite mailbox allows any registered participant to initiate or receive messages; it is not a network or authentication service. Provider adapters return unverified proposals, not executed code.
 
-Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 201 tests passed in the latest local regression run (including nine new scoped MCP hardening regressions). No network requests, credentials, or costs were incurred.
+Python 3.9+ standard library only. Run `python -m unittest discover -v` from this directory. 213 tests passed in the latest local regression run (including twelve new local provisioning and interoperability regressions). No provider network requests, real credentials, or costs were incurred. Run python mcp_interop.py for the disposable two-client probe; see CLAUDE_SETUP.md for the trusted operator provisioning helper.
 
 ## Resume development (any AI agent or human)
 

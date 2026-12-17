@@ -24,3 +24,15 @@ The probe starts only the local Python MCP server, exercises initialization, too
 Existing unrestricted actor tokens are rejected by MCP initialization; provision a fresh mailbox-only token using the trusted operator method above, outside chat and source control. Each token is pinned to one project even when its actor is a member of multiple projects. Project grant revocation permanently invalidates that project's scoped tokens; regrant requires new provisioning. Scoped tokens cannot access dashboard, finance, task assignment or execution APIs. All calls recheck current permission.
 
 Use canonical absolute database and token file paths, owner-only parent directories (0700), owner-only single-link regular files (0600), no symbolic links or hardlinks, and protected existing SQLite journal/WAL/SHM files. The preflight validates exact generated local subprocess settings and starts only the Python mailbox server with a minimized environment. No Claude executable or provider session is launched. These checks assume trusted local OS ownership, not an OS sandbox or protection against hostile same-user filesystem races.
+
+## Trusted local operator provisioning and two-client probe
+
+With an existing protected DB and existing actor/project grant, choose a new private token path outside source trees. Only the trusted operator may authorize this action:
+
+    python mcp_provision.py --db /absolute/private/devrelay.db --actor example-agent --project example --token-file /absolute/private/new.token --authorize-provisioning
+
+The CLI writes a new 0600 mailbox-only token file, never overwrites existing files or prints the secret, and rolls back on write failure. The file and database are separate resources; a crash before DB commit may leave an unusable file. Do not retry on the same path or expose the provisioning helper to agents.
+
+    python mcp_interop.py
+
+This offline probe creates its own disposable synthetic database and two local Python client configurations. It validates challenge/reply, replay, recipient isolation, exact revocation denial and survival of the other client. It does not launch Claude or ChatGPT, use real project data, or send any paid requests. Actual provider-client acceptance remains pending.
